@@ -1,49 +1,112 @@
-import { useState } from "react";
-import reactLogo from "./assets/react.svg";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+interface UiState {
+  status: "idle" | "listening" | "transcribing" | "running" | string;
+  transcript: string;
+  output: string;
+  target: string;
+  routeDetail: string;
+  transcribeMs: number | null;
+  actionMs: number | null;
+  error: string | null;
+  shortcutRegistered: boolean;
+  workerReady: boolean;
+}
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+const INITIAL_STATE: UiState = {
+  status: "idle",
+  transcript: "",
+  output: "",
+  target: "",
+  routeDetail: "",
+  transcribeMs: null,
+  actionMs: null,
+  error: null,
+  shortcutRegistered: false,
+  workerReady: false,
+};
+
+function App() {
+  const [state, setState] = useState<UiState>(INITIAL_STATE);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+
+    invoke<UiState>("get_state")
+      .then((initial) => setState(initial))
+      .catch((err) =>
+        setState((prev) => ({ ...prev, error: String(err) }))
+      );
+
+    listen<UiState>("beck:state", (event) => {
+      setState(event.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const isBusy =
+    state.status === "transcribing" || state.status === "running";
+
+  const transcribeTiming =
+    state.transcribeMs !== null ? `${state.transcribeMs}ms` : "-";
+  const actionTiming =
+    state.actionMs !== null ? `${state.actionMs}ms` : "-";
+  const routeBadge = state.target
+    ? state.routeDetail
+      ? `${state.target} (${state.routeDetail})`
+      : state.target
+    : "-";
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
+    <main className="app">
+      <div className="status-row">
+        <div>
+          <strong>Status:</strong> <code>{state.status}</code>
+          <span className="meta">
+            {" "}
+            | Hotkey: Alt+Space (
+            {state.shortcutRegistered ? "active" : "inactive"}) | Whisper:{" "}
+            {state.workerReady ? "warm" : "loading"}
+          </span>
+        </div>
+        <button
+          type="button"
+          disabled={isBusy}
+          onClick={() => invoke("toggle_recording")}
+        >
+          {state.status === "listening" ? "Stop" : "Record"}
+        </button>
       </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
 
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
+      <div className="meta">
+        Route: <code>{routeBadge}</code> | transcribe: {transcribeTiming} |
+        action: {actionTiming}
+      </div>
+
+      {state.error && (
+        <section className="block error">
+          <div className="label">Error</div>
+          <pre>{state.error}</pre>
+        </section>
+      )}
+
+      <section className="block">
+        <div className="label">Raw Transcript</div>
+        <pre>{state.transcript || "(none)"}</pre>
+      </section>
+
+      <section className="block">
+        <div className="label">Output</div>
+        <pre>{state.output || "(none)"}</pre>
+      </section>
     </main>
   );
 }

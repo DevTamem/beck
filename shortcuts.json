@@ -1,0 +1,10 @@
+{
+  "open": {
+    "spotify": "spotify:"
+  },
+  "kill_allowlist": {
+    "spotify": "Spotify.exe",
+    "discord": "Discord.exe",
+    "chrome": "chrome.exe"
+  }
+}
