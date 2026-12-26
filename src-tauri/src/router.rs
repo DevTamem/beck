@@ -5,6 +5,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Instant;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -20,9 +21,20 @@ const FILLER_WORDS: &[&str] = &[
 ];
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OpenTarget {
+    Shell(String),
+    Executable {
+        cmd: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
 struct ShortcutsConfig {
     #[serde(default)]
-    open: HashMap<String, String>,
+    open: HashMap<String, OpenTarget>,
     #[serde(default)]
     kill_allowlist: HashMap<String, String>,
 }
@@ -48,7 +60,7 @@ pub struct RouteOutcome {
 
 pub struct WhisperWorker {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
@@ -104,7 +116,7 @@ impl WhisperWorker {
 
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout: reader,
         })
     }
@@ -113,12 +125,44 @@ impl WhisperWorker {
         matches!(self.child.try_wait(), Ok(None))
     }
 
+    pub fn shutdown(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "__EXIT__");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+
+        // Give the Python worker a brief moment to exit cleanly on __EXIT__/EOF.
+        for _ in 0..10 {
+            if !self.is_alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Force-terminate the full process tree on Windows so no orphan Python process remains.
+        #[cfg(windows)]
+        {
+            let pid = self.child.id().to_string();
+            let _ = new_command("taskkill")
+                .args(["/PID", &pid, "/T", "/F"])
+                .output();
+        }
+
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
     pub fn transcribe(&mut self, wav_path: &Path) -> Result<(String, u128), String> {
         let started = Instant::now();
 
-        writeln!(self.stdin, "{}", wav_path.display())
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "Whisper worker stdin is closed".to_string())?;
+        writeln!(stdin, "{}", wav_path.display())
             .map_err(|e| format!("Failed to send audio path to Whisper worker: {e}"))?;
-        self.stdin
+        stdin
             .flush()
             .map_err(|e| format!("Failed to flush Whisper worker stdin: {e}"))?;
 
@@ -151,8 +195,7 @@ impl WhisperWorker {
 
 impl Drop for WhisperWorker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.shutdown();
     }
 }
 
@@ -226,7 +269,23 @@ fn resolve_project_file(relative: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn normalize_transcript(raw: &str) -> String {
+fn collapse_repeated_phrase(normalized: &str) -> (String, bool) {
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let n = words.len();
+
+    for phrase_len in 1..=4 {
+        if n >= phrase_len * 2 && n % phrase_len == 0 {
+            let pattern = &words[..phrase_len];
+            if words.chunks(phrase_len).all(|chunk| chunk == pattern) {
+                return (pattern.join(" "), true);
+            }
+        }
+    }
+
+    (normalized.to_string(), false)
+}
+
+fn normalize_transcript(raw: &str) -> (String, bool) {
     let cleaned: String = raw
         .trim()
         .chars()
@@ -239,7 +298,8 @@ fn normalize_transcript(raw: &str) -> String {
         })
         .collect();
 
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapse_repeated_phrase(&joined)
 }
 
 fn is_single_word_filler(normalized: &str) -> bool {
@@ -261,10 +321,44 @@ fn load_shortcuts() -> Result<ShortcutsConfig, String> {
         .map_err(|e| format!("Failed to parse {}: {e}", path.display()))
 }
 
-fn find_case_insensitive<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+fn find_case_insensitive<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
     map.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| v)
+}
+
+fn resolve_localappdata(path: &str) -> Result<String, String> {
+    if path.contains("%LOCALAPPDATA%") {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .map_err(|e| format!("Failed to resolve LOCALAPPDATA env var: {e}"))?;
+        Ok(path.replace("%LOCALAPPDATA%", &local_app_data))
+    } else {
+        Ok(path.to_string())
+    }
+}
+
+fn spawn_open_target(target: &OpenTarget) -> Result<(), String> {
+    match target {
+        OpenTarget::Shell(uri_or_name) => {
+            new_command("cmd")
+                .args(["/C", "start", "", uri_or_name])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to launch '{uri_or_name}': {e}"))?;
+            Ok(())
+        }
+        OpenTarget::Executable { cmd, args } => {
+            let resolved = resolve_localappdata(cmd)?;
+            new_command(&resolved)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?;
+            Ok(())
+        }
+    }
 }
 
 fn strip_kill_prefix(normalized: &str) -> Option<&str> {
@@ -278,9 +372,44 @@ fn strip_kill_prefix(normalized: &str) -> Option<&str> {
     None
 }
 
+pub fn predict_target(transcript: &str) -> (&'static str, &'static str) {
+    let (normalized, _) = normalize_transcript(transcript);
+    if normalized.is_empty() || is_single_word_filler(&normalized) {
+        return ("local", "ignored");
+    }
+    if let Ok(shortcuts) = load_shortcuts() {
+        if let Some(app) = normalized.strip_prefix("open ") {
+            if find_case_insensitive(&shortcuts.open, app).is_some() {
+                return ("local", "open");
+            }
+        }
+        if let Some(app) = strip_kill_prefix(&normalized) {
+            if find_case_insensitive(&shortcuts.kill_allowlist, app).is_some() {
+                return ("local", "kill");
+            }
+            return ("local", "blocked");
+        }
+    }
+    ("agy", "cli")
+}
+
+fn is_process_running(exe_name: &str) -> bool {
+    let Ok(mut sys) = System::new() else {
+        return false;
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.processes()
+        .values()
+        .any(|proc_| proc_.name().to_string_lossy().eq_ignore_ascii_case(exe_name))
+}
+
 pub fn route_transcript(transcript: &str) -> Result<RouteOutcome, String> {
     let started = Instant::now();
-    let normalized = normalize_transcript(transcript);
+    let (normalized, was_deduped) = normalize_transcript(transcript);
 
     if normalized.is_empty() {
         return Ok(RouteOutcome {
@@ -304,45 +433,39 @@ pub fn route_transcript(transcript: &str) -> Result<RouteOutcome, String> {
 
     if let Some(app) = normalized.strip_prefix("open ") {
         if let Some(target) = find_case_insensitive(&shortcuts.open, app) {
-            let status = new_command("cmd")
-                .args(["/C", "start", "", target])
-                .status()
-                .map_err(|e| format!("Failed to launch '{target}': {e}"))?;
+            spawn_open_target(target)?;
 
-            let elapsed_ms = started.elapsed().as_millis();
-            if status.success() {
-                return Ok(RouteOutcome {
-                    target: "local".to_string(),
-                    detail: "open".to_string(),
-                    output: format!("Launched {app} ({target})"),
-                    elapsed_ms,
-                });
-            } else {
-                return Err(format!("Failed to launch {app} ({target})"));
-            }
+            return Ok(RouteOutcome {
+                target: "local".to_string(),
+                detail: "open".to_string(),
+                output: format!("Opened {app}"),
+                elapsed_ms: started.elapsed().as_millis(),
+            });
         }
     }
 
     if let Some(app) = strip_kill_prefix(&normalized) {
         if let Some(exe) = find_case_insensitive(&shortcuts.kill_allowlist, app) {
-            let out = new_command("taskkill")
-                .args(["/IM", exe, "/F"])
-                .output()
-                .map_err(|e| format!("Failed to run taskkill for {exe}: {e}"))?;
+            if !is_process_running(exe) {
+                return Ok(RouteOutcome {
+                    target: "local".to_string(),
+                    detail: "kill".to_string(),
+                    output: format!("{app} isn't running"),
+                    elapsed_ms: started.elapsed().as_millis(),
+                });
+            }
 
-            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let combined = match (stdout.is_empty(), stderr.is_empty()) {
-                (false, true) => stdout,
-                (true, false) => stderr,
-                (false, false) => format!("{stdout}\n{stderr}"),
-                (true, true) => format!("taskkill exited with {:?}", out.status.code()),
-            };
+            new_command("taskkill")
+                .args(["/IM", exe.as_str(), "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to run taskkill for {exe}: {e}"))?;
 
             return Ok(RouteOutcome {
                 target: "local".to_string(),
                 detail: "kill".to_string(),
-                output: combined,
+                output: format!("Closed {app}"),
                 elapsed_ms: started.elapsed().as_millis(),
             });
         } else {
@@ -357,8 +480,14 @@ pub fn route_transcript(transcript: &str) -> Result<RouteOutcome, String> {
         }
     }
 
+    let prompt = if was_deduped {
+        normalized.as_str()
+    } else {
+        transcript
+    };
+
     let out = new_command("agy")
-        .args(["-p", transcript, "--mode", "auto"])
+        .args(["-p", prompt, "--mode", "auto"])
         .output()
         .map_err(|e| format!("Failed to spawn agy: {e}"))?;
 

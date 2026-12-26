@@ -18,7 +18,7 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
 
-INITIAL_PROMPT = "Open Spotify. Kill Spotify. Close Discord. Kill Chrome."
+INITIAL_PROMPT = "Open Spotify. Open Discord. Open Chrome. Kill Spotify. Close Discord. Kill Chrome."
 
 
 def load_model(model_size: str):
@@ -35,7 +35,10 @@ def transcribe_file(model, audio_path: str) -> str:
         audio_path,
         language="en",
         beam_size=1,
-        vad_filter=False,
+        temperature=(0.0, 0.2, 0.4),
+        repetition_penalty=1.15,
+        vad_filter=True,
+        vad_parameters=dict(min_silence_duration_ms=400),
         condition_on_previous_text=False,
         initial_prompt=INITIAL_PROMPT,
     )
@@ -50,6 +53,8 @@ def serve(model_size: str) -> int:
         audio_path = raw_line.strip()
         if not audio_path:
             continue
+        if audio_path == "__EXIT__":
+            break
         try:
             text = transcribe_file(model, audio_path)
             print(json.dumps({"text": text, "error": None}), flush=True)

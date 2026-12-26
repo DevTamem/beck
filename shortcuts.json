@@ -1,6 +1,11 @@
 {
   "open": {
-    "spotify": "spotify:"
+    "spotify": "spotify:",
+    "discord": {
+      "cmd": "%LOCALAPPDATA%\\Discord\\Update.exe",
+      "args": ["--processStart", "Discord.exe"]
+    },
+    "chrome": "chrome"
   },
   "kill_allowlist": {
     "spotify": "Spotify.exe",

@@ -7,6 +7,30 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
+    if src_rate == dst_rate || samples.len() < 2 {
+        return samples.to_vec();
+    }
+
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+
+    for i in 0..out_len {
+        let src_pos = i as f64 * ratio;
+        let idx = (src_pos.floor() as usize).min(samples.len() - 1);
+        let next_idx = (idx + 1).min(samples.len() - 1);
+        let frac = src_pos - idx as f64;
+        let interpolated =
+            samples[idx] as f64 * (1.0 - frac) + samples[next_idx] as f64 * frac;
+        out.push(interpolated.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+    }
+
+    out
+}
+
 pub struct RecordingHandle {
     stop_flag: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<Result<PathBuf, String>>>,
@@ -153,6 +177,8 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             return Err("No audio captured from microphone".to_string());
         }
 
+        let pcm_16k = resample_mono_i16(&recorded, sample_rate, TARGET_SAMPLE_RATE);
+
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -161,14 +187,14 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
 
         let spec = WavSpec {
             channels: 1,
-            sample_rate,
+            sample_rate: TARGET_SAMPLE_RATE,
             bits_per_sample: 16,
             sample_format: WavSampleFormat::Int,
         };
 
         let mut writer = WavWriter::create(&wav_path, spec)
             .map_err(|e| format!("Failed to create WAV file: {e}"))?;
-        for &sample in recorded.iter() {
+        for &sample in pcm_16k.iter() {
             writer
                 .write_sample(sample)
                 .map_err(|e| format!("Failed to write WAV sample: {e}"))?;
