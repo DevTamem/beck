@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion } from "motion/react";
 import "./App.css";
 
 interface UiState {
+  seq: number;
   status: "idle" | "listening" | "transcribing" | "running" | "result" | "error" | string;
   statusText: string | null;
   transcript: string;
@@ -20,6 +20,7 @@ interface UiState {
 }
 
 const INITIAL_STATE: UiState = {
+  seq: 0,
   status: "idle",
   statusText: null,
   transcript: "",
@@ -86,10 +87,11 @@ function App() {
 
     const applyState = (next: UiState) => {
       if (cancelled) return;
+      if (next.seq < stateRef.current.seq) return;
       stateRef.current = next;
-      flushSync(() => {
-        setState(next);
-      });
+      setState(next);
+      // Gentle frontend repaint nudge (never synchronous Win32 UpdateWindow).
+      window.requestAnimationFrame(() => {});
     };
 
     invoke<UiState>("get_state")
@@ -115,21 +117,12 @@ function App() {
       }
     };
 
-    const onBlur = () => {
-      const { status, routeDetail } = stateRef.current;
-      if (status === "error" || (status === "result" && routeDetail !== "open")) {
-        dismiss();
-      }
-    };
-
     window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("blur", onBlur);
 
     return () => {
       cancelled = true;
       if (unlisten) unlisten();
       window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("blur", onBlur);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -158,22 +151,23 @@ function App() {
 
   return (
     <div
-      className="flex h-screen w-screen items-end justify-center bg-transparent p-2"
+      className={`flex h-screen w-screen items-end justify-center bg-transparent p-2 ${
+        isVisible ? "pointer-events-auto" : "pointer-events-none"
+      }`}
       onMouseDown={handleBackdropClick}
     >
       <AnimatePresence>
         {isVisible && (
           <motion.div
             key="beck-pill"
-            layout
-            initial={{ opacity: 0, y: 14, scale: 0.96 }}
+            initial={{ opacity: 0, y: 12, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 10, scale: 0.96 }}
+            exit={{ opacity: 0, y: 8, scale: 0.97 }}
             transition={PILL_SPRING}
             onMouseDown={(e) => e.stopPropagation()}
             onMouseEnter={handleMouseEnter}
             onMouseLeave={handleMouseLeave}
-            className={`border border-[#27272a] bg-[#09090b] text-white ${
+            className={`border border-[#27272a] bg-[#09090b] text-white transition-[width,border-radius,padding] duration-150 ${
               isExpanded
                 ? "w-full max-w-[496px] rounded-2xl px-4 py-3"
                 : "w-auto min-w-[220px] max-w-[496px] rounded-full px-4 py-2.5"
@@ -237,7 +231,8 @@ function App() {
                   </span>
                 )}
 
-                {isExpanded && (
+                {(isExpanded ||
+                  (state.status === "running" && state.target === "agy")) && (
                   <button
                     type="button"
                     onClick={dismiss}
@@ -250,39 +245,30 @@ function App() {
               </div>
             </div>
 
-            <AnimatePresence initial={false}>
-              {isExpanded && (
-                <motion.div
-                  key="beck-body"
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: "auto" }}
-                  exit={{ opacity: 0, height: 0 }}
-                  transition={{ duration: 0.16, ease: "easeOut" }}
-                  className="overflow-hidden"
-                >
-                  <div className="beck-scroll mt-2.5 max-h-[220px] overflow-y-auto border-t border-[#27272a] pt-2.5 select-text">
-                    <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-zinc-200">
-                      {state.status === "error"
-                        ? state.error || "Unknown error"
-                        : state.output || "(no output)"}
-                    </pre>
-                  </div>
+            {isExpanded && (
+              <div className="mt-2.5 border-t border-[#27272a] pt-2.5">
+                <div className="beck-scroll max-h-[220px] overflow-y-auto select-text">
+                  <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-zinc-200">
+                    {state.status === "error"
+                      ? state.error || "Unknown error"
+                      : state.output || "(no output)"}
+                  </pre>
+                </div>
 
-                  <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#18181b] pt-2 font-mono text-[11px] text-zinc-500">
-                    <span>
-                      transcribe:{" "}
-                      {state.transcribeMs !== null
-                        ? `${state.transcribeMs}ms`
-                        : "-"}
-                      {" | "}
-                      action:{" "}
-                      {state.actionMs !== null ? `${state.actionMs}ms` : "-"}
-                    </span>
-                    <span className="text-zinc-600">Esc</span>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
+                <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#18181b] pt-2 font-mono text-[11px] text-zinc-500">
+                  <span>
+                    transcribe:{" "}
+                    {state.transcribeMs !== null
+                      ? `${state.transcribeMs}ms`
+                      : "-"}
+                    {" | "}
+                    action:{" "}
+                    {state.actionMs !== null ? `${state.actionMs}ms` : "-"}
+                  </span>
+                  <span className="text-zinc-600">Esc</span>
+                </div>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

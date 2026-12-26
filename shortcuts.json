@@ -5,7 +5,8 @@
       "cmd": "%LOCALAPPDATA%\\Discord\\Update.exe",
       "args": ["--processStart", "Discord.exe"]
     },
-    "chrome": "chrome"
+    "chrome": "chrome",
+    "youtube": "https://www.youtube.com"
   },
   "kill_allowlist": {
     "spotify": "Spotify.exe",

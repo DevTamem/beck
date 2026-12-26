@@ -18,7 +18,10 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
 
-INITIAL_PROMPT = "Open Spotify. Open Discord. Open Chrome. Kill Spotify. Close Discord. Kill Chrome."
+INITIAL_PROMPT = (
+    "What time is it? Today's date. Play, pause, next, previous, mute, unmute, "
+    "volume, sleep, lock, open, kill, Spotify, Discord, YouTube, GitHub, Google, Rust."
+)
 
 
 def load_model(model_size: str):
@@ -38,7 +41,7 @@ def transcribe_file(model, audio_path: str) -> str:
         temperature=(0.0, 0.2, 0.4),
         repetition_penalty=1.15,
         vad_filter=True,
-        vad_parameters=dict(min_silence_duration_ms=400),
+        vad_parameters=dict(min_silence_duration_ms=400, speech_pad_ms=250),
         condition_on_previous_text=False,
         initial_prompt=INITIAL_PROMPT,
     )

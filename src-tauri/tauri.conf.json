@@ -20,10 +20,11 @@
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
+        "focusable": false,
         "skipTaskbar": true,
         "shadow": false,
-        "visible": false,
-        "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
+        "visible": true,
+        "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=HardwareMediaKeyHandling"
       }
     ],
     "security": {

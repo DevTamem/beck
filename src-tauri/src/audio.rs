@@ -1,8 +1,8 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
 use hound::{SampleFormat as WavSampleFormat, WavSpec, WavWriter};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -74,15 +74,32 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
         };
 
         let sample_format = supported_config.sample_format();
-        let config: StreamConfig = supported_config.into();
+        let buffer_size = match supported_config.buffer_size() {
+            SupportedBufferSize::Range { min, max } => {
+                // Request ~50ms buffer to avoid WASAPI startup discontinuity clipping.
+                let desired = (supported_config.sample_rate() / 20).clamp(*min, *max);
+                BufferSize::Fixed(desired)
+            }
+            SupportedBufferSize::Unknown => BufferSize::Default,
+        };
+        let mut config: StreamConfig = supported_config.into();
+        config.buffer_size = buffer_size;
         let channels = config.channels as usize;
         let sample_rate = config.sample_rate;
 
-        let samples: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
+        let samples: Arc<Mutex<Vec<i16>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(sample_rate as usize * 10)));
         let samples_writer = Arc::clone(&samples);
 
-        let err_fn = |err| {
-            eprintln!("Audio input stream error: {err}");
+        let underrun_count = AtomicUsize::new(0);
+        let err_fn = move |err| {
+            let msg = format!("{err}");
+            if msg.to_ascii_lowercase().contains("underrun")
+                && underrun_count.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                return;
+            }
+            eprintln!("Audio input stream error: {msg}");
         };
 
         let stream_result = match sample_format {
