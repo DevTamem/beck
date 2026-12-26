@@ -1,0 +1,870 @@
+use crate::win32;
+use chrono::Local;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const KILL_ALIASES: &[&str] = &["kill ", "close ", "quit ", "stop "];
+const ALLOWED_URI_SCHEMES: &[&str] = &["spotify:"];
+
+const FILLER_WORDS: &[&str] = &[
+    "you", "thanks", "thank", "uh", "um", "umm", "uhh", "hmm", "hm", "ah", "oh", "huh", "eh",
+    "mm", "mhm", "ok", "okay", "yeah", "yep", "yup", "nah", "hey", "hi", "bye", "so", "well",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OpenTarget {
+    Shell(String),
+    Executable {
+        cmd: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ShortcutsConfig {
+    #[serde(default)]
+    open: HashMap<String, OpenTarget>,
+    #[serde(default)]
+    kill_allowlist: HashMap<String, String>,
+}
+
+struct ShortcutsCache {
+    path: Option<PathBuf>,
+    mtime: Option<SystemTime>,
+    config: ShortcutsConfig,
+}
+
+static SHORTCUTS_CACHE: OnceLock<Mutex<ShortcutsCache>> = OnceLock::new();
+
+#[derive(Debug, Deserialize)]
+struct WorkerReady {
+    ready: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkerResponse {
+    text: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteOutcome {
+    pub target: String,
+    pub detail: String,
+    pub output: String,
+    pub elapsed_ms: u128,
+}
+
+pub struct WhisperWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WhisperWorker {
+    pub fn spawn() -> Result<Self, String> {
+        let script_path = resolve_project_file("scripts/transcribe.py")?;
+        let mut cmd = Command::new("uv");
+        cmd.args(["run", "--python", "3.12"])
+            .arg(&script_path)
+            .arg("--serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn uv Whisper worker: {e}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to capture Whisper worker stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to capture Whisper worker stdout".to_string())?;
+        let mut reader = BufReader::new(stdout);
+
+        let mut ready_line = String::new();
+        let bytes = reader
+            .read_line(&mut ready_line)
+            .map_err(|e| format!("Failed waiting for Whisper worker ready signal: {e}"))?;
+        if bytes == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Whisper worker exited before becoming ready".to_string());
+        }
+
+        let ready: WorkerReady = serde_json::from_str(ready_line.trim()).map_err(|e| {
+            format!(
+                "Unexpected Whisper worker ready message '{}': {e}",
+                ready_line.trim()
+            )
+        })?;
+
+        if !ready.ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Whisper worker reported ready=false".to_string());
+        }
+
+        Ok(Self {
+            child,
+            stdin: Some(stdin),
+            stdout: reader,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn shutdown(&mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = writeln!(stdin, "__EXIT__");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+
+        for _ in 0..10 {
+            if !self.is_alive() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        kill_process_tree(self.child.id(), true);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    pub fn transcribe(&mut self, wav_path: &Path) -> Result<(String, u128), String> {
+        let started = Instant::now();
+
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "Whisper worker stdin is closed".to_string())?;
+        writeln!(stdin, "{}", wav_path.display())
+            .map_err(|e| format!("Failed to send audio path to Whisper worker: {e}"))?;
+        stdin
+            .flush()
+            .map_err(|e| format!("Failed to flush Whisper worker stdin: {e}"))?;
+
+        let mut response_line = String::new();
+        let bytes = self
+            .stdout
+            .read_line(&mut response_line)
+            .map_err(|e| format!("Failed to read response from Whisper worker: {e}"))?;
+
+        let elapsed_ms = started.elapsed().as_millis();
+
+        if bytes == 0 {
+            return Err("Whisper worker closed stdout unexpectedly".to_string());
+        }
+
+        let resp: WorkerResponse = serde_json::from_str(response_line.trim()).map_err(|e| {
+            format!(
+                "Invalid JSON from Whisper worker '{}': {e}",
+                response_line.trim()
+            )
+        })?;
+
+        if let Some(err) = resp.error {
+            return Err(format!("Transcription failed: {err}"));
+        }
+
+        Ok((resp.text, elapsed_ms))
+    }
+}
+
+impl Drop for WhisperWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub fn transcribe_with_worker(
+    slot: &mut Option<WhisperWorker>,
+    wav_path: &Path,
+) -> Result<(String, u128), String> {
+    let needs_spawn = match slot.as_mut() {
+        Some(worker) => !worker.is_alive(),
+        None => true,
+    };
+
+    if needs_spawn {
+        *slot = Some(WhisperWorker::spawn()?);
+    }
+
+    let worker = slot.as_mut().expect("worker initialized");
+    match worker.transcribe(wav_path) {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            if !worker.is_alive() {
+                *slot = Some(WhisperWorker::spawn()?);
+                let respawned = slot.as_mut().expect("worker respawned");
+                respawned.transcribe(wav_path)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+pub fn kill_process_tree(pid: u32, wait: bool) {
+    #[cfg(windows)]
+    {
+        let pid_str = pid.to_string();
+        let mut cmd = new_command("taskkill");
+        cmd.args(["/PID", &pid_str, "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if wait {
+            let _ = cmd.status();
+        } else {
+            let _ = cmd.spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, wait);
+    }
+}
+
+fn new_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.stdin(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn resolve_project_file(relative: &str) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(relative));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join(relative));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(relative));
+        }
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(workspace_root) = manifest_dir.parent() {
+        candidates.push(workspace_root.join(relative));
+    }
+
+    for path in &candidates {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+    }
+
+    Err(format!(
+        "Could not locate '{relative}' (checked {:?})",
+        candidates
+    ))
+}
+
+fn collapse_repeated_phrase(normalized: &str) -> (String, bool) {
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    let n = words.len();
+
+    for phrase_len in 1..=4 {
+        if n >= phrase_len * 2 && n % phrase_len == 0 {
+            let pattern = &words[..phrase_len];
+            if words.chunks(phrase_len).all(|chunk| chunk == pattern) {
+                return (pattern.join(" "), true);
+            }
+        }
+    }
+
+    (normalized.to_string(), false)
+}
+
+fn normalize_transcript(raw: &str) -> (String, bool) {
+    let mut cleaned = String::with_capacity(raw.len());
+    for c in raw.trim().chars() {
+        if c == '\'' || c == '\u{2019}' {
+            // Strip apostrophes so "what's" -> "whats" and "today's" -> "todays".
+            continue;
+        }
+        if c.is_alphanumeric() || c.is_whitespace() {
+            cleaned.push(c.to_ascii_lowercase());
+        } else {
+            cleaned.push(' ');
+        }
+    }
+
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapse_repeated_phrase(&joined)
+}
+
+fn is_single_word_filler(normalized: &str) -> bool {
+    let mut words = normalized.split_whitespace();
+    let Some(first) = words.next() else {
+        return true;
+    };
+    if words.next().is_some() {
+        return false;
+    }
+    first.len() <= 1 || FILLER_WORDS.contains(&first)
+}
+
+fn is_allowed_url_or_uri(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return true;
+    }
+    ALLOWED_URI_SCHEMES.iter().any(|scheme| lower.starts_with(scheme))
+}
+
+fn validate_shortcuts_config(cfg: &ShortcutsConfig) -> Result<(), String> {
+    for (name, target) in &cfg.open {
+        match target {
+            OpenTarget::Shell(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+                    return Err(format!("Invalid open target for '{name}'"));
+                }
+                if trimmed.contains(':') && !is_allowed_url_or_uri(trimmed) {
+                    return Err(format!(
+                        "Disallowed URL/URI scheme in shortcuts.json for '{name}'"
+                    ));
+                }
+            }
+            OpenTarget::Executable { cmd, .. } => {
+                if cmd.trim().is_empty() || cmd.chars().any(|c| c.is_control()) {
+                    return Err(format!("Invalid executable path for '{name}'"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_shortcuts() -> Result<ShortcutsConfig, String> {
+    let lock = SHORTCUTS_CACHE.get_or_init(|| {
+        Mutex::new(ShortcutsCache {
+            path: None,
+            mtime: None,
+            config: ShortcutsConfig::default(),
+        })
+    });
+
+    let mut cache = lock
+        .lock()
+        .map_err(|_| "Failed to lock shortcuts cache".to_string())?;
+
+    let path = match &cache.path {
+        Some(p) => p.clone(),
+        None => {
+            let resolved = resolve_project_file("shortcuts.json")?;
+            cache.path = Some(resolved.clone());
+            resolved
+        }
+    };
+
+    let current_mtime = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok();
+
+    if cache.mtime.is_some() && cache.mtime == current_mtime {
+        return Ok(cache.config.clone());
+    }
+
+    let reload_result = fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read shortcuts.json: {e}"))
+        .and_then(|content| {
+            serde_json::from_str::<ShortcutsConfig>(&content)
+                .map_err(|e| format!("Failed to parse shortcuts.json: {e}"))
+        })
+        .and_then(|cfg| {
+            validate_shortcuts_config(&cfg)?;
+            Ok(cfg)
+        });
+
+    match reload_result {
+        Ok(cfg) => {
+            cache.config = cfg.clone();
+            cache.mtime = current_mtime;
+            Ok(cfg)
+        }
+        Err(err) => {
+            eprintln!("shortcuts.json reload error (keeping previous config): {err}");
+            if cache.mtime.is_some() {
+                Ok(cache.config.clone())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn find_case_insensitive<'a, V>(map: &'a HashMap<String, V>, key: &str) -> Option<&'a V> {
+    map.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+fn resolve_localappdata(path: &str) -> Result<String, String> {
+    if path.contains("%LOCALAPPDATA%") {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .map_err(|e| format!("Failed to resolve LOCALAPPDATA env var: {e}"))?;
+        Ok(path.replace("%LOCALAPPDATA%", &local_app_data))
+    } else {
+        Ok(path.to_string())
+    }
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(b as char);
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push(char::from_digit((b >> 4) as u32, 16).unwrap().to_ascii_uppercase());
+                encoded.push(char::from_digit((b & 0x0f) as u32, 16).unwrap().to_ascii_uppercase());
+            }
+        }
+    }
+    encoded
+}
+
+fn spawn_open_target(target: &OpenTarget) -> Result<(), String> {
+    match target {
+        OpenTarget::Shell(uri_or_name) => {
+            let trimmed = uri_or_name.trim();
+            if trimmed.contains(':') && !is_allowed_url_or_uri(trimmed) {
+                return Err("Disallowed URL/URI scheme".to_string());
+            }
+            win32::open_url_or_uri(trimmed)
+        }
+        OpenTarget::Executable { cmd, args } => {
+            let resolved = resolve_localappdata(cmd)?;
+            new_command(&resolved)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?;
+            Ok(())
+        }
+    }
+}
+
+fn strip_kill_prefix(normalized: &str) -> Option<&str> {
+    for prefix in KILL_ALIASES {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn parse_spoken_word_unit(word: &str) -> Option<i32> {
+    match word {
+        "zero" | "oh" => Some(0),
+        "one" => Some(1),
+        "two" | "to" | "too" => Some(2),
+        "three" => Some(3),
+        "four" | "for" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        _ => None,
+    }
+}
+
+fn parse_spoken_tens(word: &str) -> Option<i32> {
+    match word {
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        "forty" | "fourty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
+        _ => None,
+    }
+}
+
+fn parse_spoken_number(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<i32>() {
+        return Some(n);
+    }
+
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    match words.as_slice() {
+        ["hundred"] => Some(100),
+        ["one", "hundred"] | ["a", "hundred"] => Some(100),
+        [w] => parse_spoken_word_unit(w).or_else(|| parse_spoken_tens(w)),
+        [tens, ones] => {
+            let t = parse_spoken_tens(tens)?;
+            let o = parse_spoken_word_unit(ones)?;
+            if (1..=9).contains(&o) {
+                Some(t + o)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_set_volume(normalized: &str) -> Option<u8> {
+    let rest = normalized
+        .strip_prefix("set volume to ")
+        .or_else(|| normalized.strip_prefix("volume "))?;
+    let trimmed = rest.trim().strip_suffix("percent").unwrap_or(rest).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = parse_spoken_number(trimmed)?;
+    Some(parsed.clamp(0, 100) as u8)
+}
+
+fn parse_google_query(normalized: &str) -> Option<&str> {
+    let rest = normalized
+        .strip_prefix("search google for ")
+        .or_else(|| normalized.strip_prefix("google "))?;
+    let query = rest.trim();
+    if query.is_empty() {
+        None
+    } else {
+        Some(query)
+    }
+}
+
+enum LocalAction<'a> {
+    Time,
+    Date,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    VolumeMute,
+    VolumeUp,
+    VolumeDown,
+    VolumeSet(u8),
+    GoogleSearch(&'a str),
+    LockScreen,
+    SleepComputer,
+}
+
+fn match_builtin_local(normalized: &str) -> Option<LocalAction<'_>> {
+    match normalized {
+        "what time is it" | "current time" | "whats the time" => Some(LocalAction::Time),
+        "date"
+        | "what date"
+        | "what day"
+        | "what day is it"
+        | "whats the date"
+        | "what is the date"
+        | "todays date"
+        | "today date"
+        | "current date"
+        | "to days date"
+        | "today is date" => Some(LocalAction::Date),
+        "play" | "pause" | "paws" | "play pause" | "resume" => Some(LocalAction::MediaPlayPause),
+        "next" | "next track" | "next song" | "skip" => Some(LocalAction::MediaNext),
+        "previous" | "previous track" | "previous song" | "last song" => {
+            Some(LocalAction::MediaPrev)
+        }
+        "mute" | "unmute" | "on mute" | "toggle mute" => Some(LocalAction::VolumeMute),
+        "volume up" | "turn it up" | "louder" => Some(LocalAction::VolumeUp),
+        "volume down" | "turn it down" | "quieter" => Some(LocalAction::VolumeDown),
+        "lock" | "lock screen" | "lock computer" => Some(LocalAction::LockScreen),
+        "sleep" | "put computer to sleep" | "sleep computer" => Some(LocalAction::SleepComputer),
+        _ => {
+            if let Some(level) = parse_set_volume(normalized) {
+                Some(LocalAction::VolumeSet(level))
+            } else if let Some(query) = parse_google_query(normalized) {
+                Some(LocalAction::GoogleSearch(query))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn builtin_detail(action: &LocalAction<'_>) -> &'static str {
+    match action {
+        LocalAction::Time => "time",
+        LocalAction::Date => "date",
+        LocalAction::MediaPlayPause | LocalAction::MediaNext | LocalAction::MediaPrev => "media",
+        LocalAction::VolumeMute
+        | LocalAction::VolumeUp
+        | LocalAction::VolumeDown
+        | LocalAction::VolumeSet(_) => "volume",
+        LocalAction::GoogleSearch(_) => "search",
+        LocalAction::LockScreen | LocalAction::SleepComputer => "system",
+    }
+}
+
+pub fn predict_target(transcript: &str) -> (&'static str, &'static str) {
+    let (normalized, _) = normalize_transcript(transcript);
+    if normalized.is_empty() {
+        return ("local", "ignored");
+    }
+    if let Some(action) = match_builtin_local(&normalized) {
+        return ("local", builtin_detail(&action));
+    }
+    if is_single_word_filler(&normalized) {
+        return ("local", "ignored");
+    }
+    if let Ok(shortcuts) = load_shortcuts() {
+        if let Some(app) = normalized.strip_prefix("open ") {
+            if find_case_insensitive(&shortcuts.open, app).is_some() {
+                return ("local", "open");
+            }
+        }
+        if let Some(app) = strip_kill_prefix(&normalized) {
+            if find_case_insensitive(&shortcuts.kill_allowlist, app).is_some() {
+                return ("local", "kill");
+            }
+            return ("local", "blocked");
+        }
+    }
+    ("agy", "cli")
+}
+
+fn is_process_running(exe_name: &str) -> bool {
+    let Ok(mut sys) = System::new() else {
+        return false;
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.processes()
+        .values()
+        .any(|proc_| proc_.name().to_string_lossy().eq_ignore_ascii_case(exe_name))
+}
+
+pub fn route_transcript(
+    transcript: &str,
+    active_agy_pid: &Mutex<Option<u32>>,
+) -> Result<RouteOutcome, String> {
+    let started = Instant::now();
+    let (normalized, was_deduped) = normalize_transcript(transcript);
+
+    if normalized.is_empty() {
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail: "ignored".to_string(),
+            output: "(no speech detected — skipped agy)".to_string(),
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    if let Some(action) = match_builtin_local(&normalized) {
+        let detail = builtin_detail(&action).to_string();
+        let output = match action {
+            LocalAction::Time => Local::now().format("%-I:%M %p").to_string(),
+            LocalAction::Date => Local::now().format("%A, %B %-d, %Y").to_string(),
+            LocalAction::MediaPlayPause => {
+                win32::media_play_pause()?;
+                "Toggled playback".to_string()
+            }
+            LocalAction::MediaNext => {
+                win32::media_next_track()?;
+                "Next track".to_string()
+            }
+            LocalAction::MediaPrev => {
+                win32::media_prev_track()?;
+                "Previous track".to_string()
+            }
+            LocalAction::VolumeMute => {
+                win32::volume_mute()?;
+                "Toggled mute".to_string()
+            }
+            LocalAction::VolumeUp => {
+                win32::volume_up_step()?;
+                "Volume up".to_string()
+            }
+            LocalAction::VolumeDown => {
+                win32::volume_down_step()?;
+                "Volume down".to_string()
+            }
+            LocalAction::VolumeSet(level) => {
+                win32::set_master_volume(level)?;
+                format!("Volume set to {level}%")
+            }
+            LocalAction::GoogleSearch(query) => {
+                let encoded = percent_encode_query(query);
+                let url = format!("https://www.google.com/search?q={encoded}");
+                win32::open_url_or_uri(&url)?;
+                "Searching Google...".to_string()
+            }
+            LocalAction::LockScreen => {
+                win32::lock_workstation()?;
+                "Locked screen".to_string()
+            }
+            LocalAction::SleepComputer => {
+                win32::sleep_computer()?;
+                "Going to sleep...".to_string()
+            }
+        };
+
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail,
+            output,
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    if is_single_word_filler(&normalized) {
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail: "ignored".to_string(),
+            output: format!("Ignored filler/noise '{normalized}' (skipped agy)"),
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    let shortcuts = load_shortcuts()?;
+
+    if let Some(app) = normalized.strip_prefix("open ") {
+        if let Some(target) = find_case_insensitive(&shortcuts.open, app) {
+            spawn_open_target(target)?;
+
+            return Ok(RouteOutcome {
+                target: "local".to_string(),
+                detail: "open".to_string(),
+                output: format!("Opened {app}"),
+                elapsed_ms: started.elapsed().as_millis(),
+            });
+        }
+    }
+
+    if let Some(app) = strip_kill_prefix(&normalized) {
+        if let Some(exe) = find_case_insensitive(&shortcuts.kill_allowlist, app) {
+            if !is_process_running(exe) {
+                return Ok(RouteOutcome {
+                    target: "local".to_string(),
+                    detail: "info".to_string(),
+                    output: format!("{app} isn't running"),
+                    elapsed_ms: started.elapsed().as_millis(),
+                });
+            }
+
+            new_command("taskkill")
+                .args(["/IM", exe.as_str(), "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to run taskkill for {exe}: {e}"))?;
+
+            return Ok(RouteOutcome {
+                target: "local".to_string(),
+                detail: "kill".to_string(),
+                output: format!("Closed {app}"),
+                elapsed_ms: started.elapsed().as_millis(),
+            });
+        } else {
+            return Ok(RouteOutcome {
+                target: "local".to_string(),
+                detail: "blocked".to_string(),
+                output: format!("Blocked: '{app}' is not in shortcuts.json kill_allowlist"),
+                elapsed_ms: started.elapsed().as_millis(),
+            });
+        }
+    }
+
+    let prompt = if was_deduped {
+        normalized.as_str()
+    } else {
+        transcript
+    };
+
+    let child = new_command("agy")
+        .args(["-p", prompt, "--mode", "auto"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn agy: {e}"))?;
+
+    let pid = child.id();
+    if let Ok(mut guard) = active_agy_pid.lock() {
+        *guard = Some(pid);
+    }
+
+    let out_res = child.wait_with_output();
+
+    if let Ok(mut guard) = active_agy_pid.lock() {
+        if *guard == Some(pid) {
+            *guard = None;
+        }
+    }
+
+    let out = out_res.map_err(|e| format!("Failed waiting for agy: {e}"))?;
+    let elapsed_ms = started.elapsed().as_millis();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if !out.status.success() {
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("agy exited with {:?}: {detail}", out.status.code()));
+    }
+
+    let result_text = if !stdout.is_empty() {
+        stdout
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        "(agy returned empty output)".to_string()
+    };
+
+    Ok(RouteOutcome {
+        target: "agy".to_string(),
+        detail: "cli".to_string(),
+        output: result_text,
+        elapsed_ms,
+    })
+}
