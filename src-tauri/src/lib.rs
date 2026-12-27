@@ -44,6 +44,7 @@ pub struct UiState {
     pub error: Option<String>,
     pub shortcut_registered: bool,
     pub worker_ready: bool,
+    pub speaking: bool,
 }
 
 impl Default for UiState {
@@ -61,6 +62,7 @@ impl Default for UiState {
             error: None,
             shortcut_registered: false,
             worker_ready: false,
+            speaking: false,
         }
     }
 }
@@ -137,7 +139,7 @@ fn refresh_escape_shortcut(app: &AppHandle) {
     let ui_needs_escape = state
         .ui
         .lock()
-        .map(|ui| matches!(ui.status.as_str(), "listening" | "running"))
+        .map(|ui| matches!(ui.status.as_str(), "listening" | "thinking" | "running"))
         .unwrap_or(false);
     let want_escape = ui_needs_escape || state.tts.is_speaking();
     sync_escape_shortcut(app, want_escape);
@@ -209,8 +211,10 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
         ui.clone()
     };
 
-    let want_escape = matches!(snapshot.status.as_str(), "listening" | "running")
-        || app.state::<BeckState>().tts.is_speaking();
+    let want_escape = matches!(
+        snapshot.status.as_str(),
+        "listening" | "thinking" | "running"
+    ) || app.state::<BeckState>().tts.is_speaking();
     sync_escape_shortcut(app, want_escape);
 
     if snapshot.status == "idle" || snapshot.status == "listening" {
@@ -388,13 +392,29 @@ fn start_wakeword_worker_async(app: AppHandle, cfg_dir: PathBuf, cfg: WakeWordCo
     });
 }
 
+fn set_speaking_state(app: &AppHandle, speaking: bool) {
+    let changed = app
+        .state::<BeckState>()
+        .ui
+        .lock()
+        .map(|ui| ui.speaking != speaking)
+        .unwrap_or(false);
+    if changed {
+        update_and_emit(app, |ui| {
+            ui.speaking = speaking;
+        });
+    }
+}
+
 fn handle_tts_event(app: AppHandle, event: TtsEventKind) {
     match event {
         TtsEventKind::Ready => {}
         TtsEventKind::Speaking => {
+            set_speaking_state(&app, true);
             refresh_escape_shortcut(&app);
         }
         TtsEventKind::Done | TtsEventKind::Stopped | TtsEventKind::Error => {
+            set_speaking_state(&app, false);
             refresh_escape_shortcut(&app);
             schedule_wake_resume(&app);
         }
@@ -424,6 +444,7 @@ fn dismiss_internal(app: &AppHandle) {
         ui.status = "idle".to_string();
         ui.status_text = None;
         ui.error = None;
+        ui.speaking = false;
     });
 
     if let Some(handle) = active_handle {
@@ -556,17 +577,23 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
             .and_then(|g| g.clone());
         let (predicted_target, predicted_detail) =
             router::predict_target(&transcript, cfg_dir.as_deref());
-        update_and_emit(&app, |ui| {
-            ui.status = "running".to_string();
-            ui.status_text = None;
+        if predicted_target == "agy" {
+            update_and_emit(&app, |ui| {
+                ui.status = "thinking".to_string();
+                ui.status_text = None;
+                ui.worker_ready = true;
+                ui.transcript = transcript.clone();
+                ui.transcribe_ms = Some(transcribe_ms as u64);
+                ui.action_ms = None;
+                ui.target = predicted_target.to_string();
+                ui.route_detail = predicted_detail.to_string();
+                ui.error = None;
+            });
+        } else if let Ok(mut ui) = app.state::<BeckState>().ui.lock() {
             ui.worker_ready = true;
             ui.transcript = transcript.clone();
             ui.transcribe_ms = Some(transcribe_ms as u64);
-            ui.action_ms = None;
-            ui.target = predicted_target.to_string();
-            ui.route_detail = predicted_detail.to_string();
-            ui.error = None;
-        });
+        }
 
         let route_result = {
             let state = app.state::<BeckState>();
@@ -758,6 +785,7 @@ fn toggle_recording_internal(app: AppHandle) {
         ui.transcribe_ms = None;
         ui.action_ms = None;
         ui.error = None;
+        ui.speaking = false;
     });
 
     // Pause wake word stream (if active) and start microphone capture off the main UI thread.
@@ -1008,6 +1036,7 @@ pub fn run() {
                                 let app_for_stop = app.clone();
                                 tauri::async_runtime::spawn_blocking(move || {
                                     app_for_stop.state::<BeckState>().tts.shutdown(false);
+                                    set_speaking_state(&app_for_stop, false);
                                     refresh_escape_shortcut(&app_for_stop);
                                     schedule_wake_resume(&app_for_stop);
                                 });
