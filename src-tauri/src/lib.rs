@@ -1,10 +1,12 @@
 mod audio;
 mod mcp;
 mod router;
+mod wakeword;
 mod win32;
 
 use audio::RecordingHandle;
 use router::WhisperWorker;
+use wakeword::{WakeWordConfig, WakeWordManager};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
@@ -64,6 +66,8 @@ struct BeckState {
     worker: Mutex<Option<WhisperWorker>>,
     active_agy_pid: Mutex<Option<u32>>,
     config_dir: Mutex<Option<PathBuf>>,
+    wakeword: WakeWordManager,
+    wakeword_cfg: Mutex<WakeWordConfig>,
     busy: AtomicBool,
     hovered: AtomicBool,
     cursor_ignored: AtomicBool,
@@ -80,6 +84,8 @@ impl Default for BeckState {
             worker: Mutex::new(None),
             active_agy_pid: Mutex::new(None),
             config_dir: Mutex::new(None),
+            wakeword: WakeWordManager::default(),
+            wakeword_cfg: Mutex::new(WakeWordConfig::default()),
             busy: AtomicBool::new(false),
             hovered: AtomicBool::new(false),
             cursor_ignored: AtomicBool::new(true),
@@ -274,6 +280,87 @@ fn abort_active_agy(app: &AppHandle, wait: bool) {
     }
 }
 
+fn schedule_wake_resume(app: &AppHandle) {
+    let state = app.state::<BeckState>();
+    let (enabled, cooldown_ms) = state
+        .wakeword_cfg
+        .lock()
+        .map(|cfg| (cfg.enabled, cfg.cooldown_ms))
+        .unwrap_or((false, 2000));
+
+    if !enabled {
+        return;
+    }
+
+    let generation = state.wakeword.next_resume_gen();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let start = Instant::now();
+        let target = Duration::from_millis(cooldown_ms);
+        while start.elapsed() < target {
+            let state = app_handle.state::<BeckState>();
+            if state.wakeword.current_resume_gen() != generation {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let state = app_handle.state::<BeckState>();
+        if state.wakeword.current_resume_gen() != generation {
+            return;
+        }
+        let still_enabled = state
+            .wakeword_cfg
+            .lock()
+            .map(|c| c.enabled)
+            .unwrap_or(false);
+        let is_recording = state
+            .recorder
+            .lock()
+            .map(|r| r.is_some())
+            .unwrap_or(true);
+        if still_enabled && !state.busy.load(Ordering::SeqCst) && !is_recording {
+            state.wakeword.resume_now();
+        }
+    });
+}
+
+fn handle_wake_trigger(app: AppHandle) {
+    let state = app.state::<BeckState>();
+    if state.busy.load(Ordering::SeqCst) {
+        return;
+    }
+    let is_idle = state
+        .ui
+        .lock()
+        .map(|ui| ui.status == "idle")
+        .unwrap_or(false);
+    let has_recorder = state
+        .recorder
+        .lock()
+        .map(|r| r.is_some())
+        .unwrap_or(true);
+    if !is_idle || has_recorder {
+        return;
+    }
+
+    // Ensure the Python mic stream is fully closed before starting cpal capture.
+    state.wakeword.pause_and_wait(Duration::from_millis(400));
+    toggle_recording_internal(app);
+}
+
+fn start_wakeword_worker_async(app: AppHandle, cfg_dir: PathBuf, cfg: WakeWordConfig) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_for_wake = app.clone();
+        let state = app.state::<BeckState>();
+        if let Err(err) = state.wakeword.start(&cfg_dir, &cfg, move || {
+            handle_wake_trigger(app_for_wake.clone());
+        }) {
+            eprintln!("Failed to start wake word worker: {err}");
+        }
+    });
+}
+
 fn dismiss_internal(app: &AppHandle) {
     let state = app.state::<BeckState>();
     state.run_gen.fetch_add(1, Ordering::SeqCst);
@@ -285,6 +372,7 @@ fn dismiss_internal(app: &AppHandle) {
         ui.status_text = None;
         ui.error = None;
     });
+    schedule_wake_resume(app);
 }
 
 fn shutdown_worker(app: &AppHandle) {
@@ -292,6 +380,7 @@ fn shutdown_worker(app: &AppHandle) {
     if state.escape_registered.swap(false, Ordering::SeqCst) {
         let _ = app.global_shortcut().unregister(escape_shortcut());
     }
+    state.wakeword.stop(true);
     abort_active_agy(app, true);
     cancel_recording_if_active(app);
     if let Ok(mut slot) = state.worker.lock() {
@@ -447,6 +536,7 @@ fn toggle_recording_internal(app: AppHandle) {
 
             if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
                 app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
+                schedule_wake_resume(&app);
             }
         });
         return;
@@ -456,6 +546,7 @@ fn toggle_recording_internal(app: AppHandle) {
         return;
     }
 
+    state.wakeword.cancel_pending_resume();
     state.busy.store(true, Ordering::SeqCst);
     let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
     update_and_emit(&app, |ui| {
@@ -470,8 +561,16 @@ fn toggle_recording_internal(app: AppHandle) {
         ui.error = None;
     });
 
-    // Start microphone capture off the main UI thread so WASAPI initialization never stalls UI.
+    // Pause wake word stream (if active) and start microphone capture off the main UI thread.
     tauri::async_runtime::spawn_blocking(move || {
+        app.state::<BeckState>()
+            .wakeword
+            .pause_and_wait(Duration::from_millis(400));
+
+        if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
+            return;
+        }
+
         match audio::start_recording() {
             Ok(handle) => {
                 let state = app.state::<BeckState>();
@@ -592,6 +691,7 @@ pub fn run() {
                 let _ = window.set_ignore_cursor_events(true);
             }
 
+            let mut initial_wake_enabled = false;
             if let Ok(cfg_dir) = app.path().app_config_dir() {
                 let desktop = app.path().desktop_dir().ok();
                 let documents = app.path().document_dir().ok();
@@ -602,8 +702,17 @@ pub fn run() {
                 ) {
                     eprintln!("Failed to initialize MCP profiles: {err}");
                 }
+
+                let ww_cfg = wakeword::ensure_default_wakeword_config(&cfg_dir);
+                initial_wake_enabled = ww_cfg.enabled;
+                if let Ok(mut slot) = app.state::<BeckState>().wakeword_cfg.lock() {
+                    *slot = ww_cfg.clone();
+                }
                 if let Ok(mut slot) = app.state::<BeckState>().config_dir.lock() {
-                    *slot = Some(cfg_dir);
+                    *slot = Some(cfg_dir.clone());
+                }
+                if ww_cfg.enabled {
+                    start_wakeword_worker_async(handle.clone(), cfg_dir, ww_cfg);
                 }
             }
 
@@ -613,6 +722,9 @@ pub fn run() {
                 MenuItemBuilder::with_id("open_shortcuts", "Open Shortcuts").build(app)?;
             let open_config_folder_item =
                 MenuItemBuilder::with_id("open_config_folder", "Open Config Folder").build(app)?;
+            let wakeword_item = CheckMenuItemBuilder::with_id("wakeword", "Wake Word")
+                .checked(initial_wake_enabled)
+                .build(app)?;
             let autostart_item = CheckMenuItemBuilder::with_id("autostart", "Launch at Startup")
                 .checked(autostart_enabled)
                 .build(app)?;
@@ -622,18 +734,42 @@ pub fn run() {
                 .separator()
                 .item(&open_shortcuts_item)
                 .item(&open_config_folder_item)
+                .item(&wakeword_item)
                 .item(&autostart_item)
                 .separator()
                 .item(&quit_item)
                 .build()?;
 
             let autostart_item_for_menu = autostart_item.clone();
+            let wakeword_item_for_menu = wakeword_item.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .tooltip("Beck")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "toggle" => toggle_tray_action(app),
+                    "wakeword" => {
+                        let state = app.state::<BeckState>();
+                        let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
+                        let next_cfg = state.wakeword_cfg.lock().ok().map(|mut cfg| {
+                            cfg.enabled = !cfg.enabled;
+                            cfg.clone()
+                        });
+                        if let (Some(dir), Some(cfg)) = (cfg_dir, next_cfg) {
+                            if let Err(err) = wakeword::save_wakeword_config(&dir, &cfg) {
+                                eprintln!("Failed to save wakeword.json: {err}");
+                            }
+                            let _ = wakeword_item_for_menu.set_checked(cfg.enabled);
+                            if cfg.enabled {
+                                start_wakeword_worker_async(app.clone(), dir, cfg);
+                            } else {
+                                let app_for_stop = app.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    app_for_stop.state::<BeckState>().wakeword.stop(false);
+                                });
+                            }
+                        }
+                    }
                     "open_shortcuts" => {
                         match router::shortcuts_file_path() {
                             Ok(path) => {

@@ -373,6 +373,10 @@ pub fn shortcuts_file_path() -> Result<PathBuf, String> {
     resolve_project_file("shortcuts.json")
 }
 
+pub fn wake_word_script_path() -> Result<PathBuf, String> {
+    resolve_project_file("scripts/wake_word.py")
+}
+
 fn load_shortcuts() -> Result<ShortcutsConfig, String> {
     let lock = SHORTCUTS_CACHE.get_or_init(|| {
         Mutex::new(ShortcutsCache {
