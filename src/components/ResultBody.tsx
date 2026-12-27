@@ -106,7 +106,7 @@ const markdownComponents: Components = {
   ),
   hr: () => <hr className="my-2.5 border-zinc-800" />,
   pre: ({ children }) => (
-    <pre className="beck-scroll my-2 overflow-x-auto rounded-lg border border-zinc-800 bg-black px-3 py-2 font-mono text-xs leading-relaxed text-zinc-200 last:mb-0">
+    <pre className="beck-scroll my-2 overflow-x-auto rounded-lg border border-zinc-800/90 bg-[#050507] px-3 py-2 font-mono text-xs leading-relaxed text-zinc-200 last:mb-0">
       {children}
     </pre>
   ),
@@ -116,7 +116,7 @@ const markdownComponents: Components = {
       return <code className="font-mono text-xs text-zinc-200">{children}</code>;
     }
     return (
-      <code className="rounded border border-zinc-800 bg-black px-1.5 py-0.5 font-mono text-[12px] text-zinc-100">
+      <code className="rounded border border-zinc-800/90 bg-[#050507] px-1.5 py-0.5 font-mono text-[12px] text-zinc-100">
         {children}
       </code>
     );
@@ -162,12 +162,12 @@ export function ResultBody({ text, isAgy }: ResultBodyProps) {
         seg.type === "entries" ? (
           <div
             key={idx}
-            className="divide-y divide-zinc-900 rounded-lg border border-zinc-800/80 bg-black/60"
+            className="divide-y divide-zinc-900/90 rounded-lg border border-zinc-800/80 bg-[#050507]/85"
           >
             {seg.rows.map((row, rowIdx) => (
               <div
                 key={rowIdx}
-                className="flex items-center gap-3 px-2.5 py-1.5 text-sm"
+                className="flex items-center gap-3 px-2.5 py-1.5 text-[13px]"
               >
                 <span
                   className={`w-9 shrink-0 font-mono text-[10px] uppercase tracking-wider ${
@@ -176,7 +176,7 @@ export function ResultBody({ text, isAgy }: ResultBodyProps) {
                 >
                   {row.kind}
                 </span>
-                <span className="min-w-0 truncate text-zinc-200">
+                <span className="min-w-0 truncate font-mono text-[12.5px] text-zinc-200">
                   {row.name}
                 </span>
               </div>

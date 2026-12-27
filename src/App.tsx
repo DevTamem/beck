@@ -7,7 +7,15 @@ import "./App.css";
 
 interface UiState {
   seq: number;
-  status: "idle" | "listening" | "transcribing" | "running" | "result" | "error" | string;
+  status:
+    | "idle"
+    | "listening"
+    | "transcribing"
+    | "thinking"
+    | "running"
+    | "result"
+    | "error"
+    | string;
   statusText: string | null;
   transcript: string;
   output: string;
@@ -18,6 +26,7 @@ interface UiState {
   error: string | null;
   shortcutRegistered: boolean;
   workerReady: boolean;
+  speaking: boolean;
 }
 
 const INITIAL_STATE: UiState = {
@@ -33,28 +42,64 @@ const INITIAL_STATE: UiState = {
   error: null,
   shortcutRegistered: false,
   workerReady: false,
+  speaking: false,
 };
 
 const PILL_SPRING = {
   type: "spring" as const,
-  stiffness: 520,
-  damping: 36,
-  mass: 0.7,
+  stiffness: 560,
+  damping: 38,
+  mass: 0.65,
 };
 
 function ListeningBars() {
+  const bars = [
+    { delay: 0, peaks: ["4px", "12px", "4px"] },
+    { delay: 0.1, peaks: ["6px", "15px", "6px"] },
+    { delay: 0.2, peaks: ["5px", "13px", "5px"] },
+    { delay: 0.3, peaks: ["6px", "14px", "6px"] },
+    { delay: 0.4, peaks: ["4px", "10px", "4px"] },
+  ];
+
   return (
-    <div className="flex items-center gap-[3px] h-3.5" aria-hidden="true">
-      {[0, 0.14, 0.28].map((delay, idx) => (
+    <div className="flex h-4 shrink-0 items-center gap-[2.5px]" aria-hidden="true">
+      {bars.map((bar, idx) => (
         <motion.span
           key={idx}
-          className="w-[2.5px] rounded-full bg-white"
-          animate={{ height: ["5px", "14px", "5px"] }}
+          className="w-[2px] rounded-full bg-zinc-100"
+          animate={{ height: bar.peaks, opacity: [0.65, 1, 0.65] }}
           transition={{
-            duration: 0.75,
+            duration: 0.72,
             repeat: Infinity,
             ease: "easeInOut",
-            delay,
+            delay: bar.delay,
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function SpeakingBars() {
+  const bars = [
+    { delay: 0, peaks: ["3px", "9px", "3px"] },
+    { delay: 0.12, peaks: ["5px", "11px", "5px"] },
+    { delay: 0.24, peaks: ["3px", "8px", "3px"] },
+    { delay: 0.36, peaks: ["4px", "10px", "4px"] },
+  ];
+
+  return (
+    <div className="flex h-3 shrink-0 items-center gap-[2px]" aria-hidden="true">
+      {bars.map((bar, idx) => (
+        <motion.span
+          key={idx}
+          className="w-[1.5px] rounded-full bg-zinc-300"
+          animate={{ height: bar.peaks, opacity: [0.5, 1, 0.5] }}
+          transition={{
+            duration: 0.68,
+            repeat: Infinity,
+            ease: "easeInOut",
+            delay: bar.delay,
           }}
         />
       ))}
@@ -65,23 +110,67 @@ function ListeningBars() {
 function PulseDot() {
   return (
     <motion.span
-      className="inline-block h-2 w-2 rounded-full bg-white"
-      animate={{ opacity: [1, 0.25, 1] }}
+      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-zinc-100"
+      animate={{ opacity: [1, 0.25, 1], scale: [1, 0.85, 1] }}
       transition={{ duration: 0.9, repeat: Infinity, ease: "easeInOut" }}
       aria-hidden="true"
     />
   );
 }
 
+function ThinkingDots() {
+  return (
+    <div className="flex shrink-0 items-center gap-[3px]" aria-hidden="true">
+      {[0, 0.16, 0.32].map((delay, idx) => (
+        <motion.span
+          key={idx}
+          className="inline-block h-1.5 w-1.5 rounded-full bg-zinc-200"
+          animate={{ opacity: [0.28, 1, 0.28], y: [0, -2, 0] }}
+          transition={{
+            duration: 0.85,
+            repeat: Infinity,
+            ease: "easeInOut",
+            delay,
+          }}
+        />
+      ))}
+    </div>
+  );
+}
+
+function routeDotColor(target: string, routeDetail: string): string {
+  if (target === "agy") {
+    if (routeDetail === "web" || routeDetail === "files") {
+      return "bg-[#c29b48]";
+    }
+    return "bg-[#2563eb]";
+  }
+  return "bg-zinc-500";
+}
+
 function App() {
   const [state, setState] = useState<UiState>(INITIAL_STATE);
   const stateRef = useRef<UiState>(INITIAL_STATE);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const [showBottomFade, setShowBottomFade] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const dismiss = useCallback(() => {
     invoke("dismiss").catch(() => {});
   }, []);
 
-  // Register Tauri listener + keyboard/blur handlers exactly once.
+  const updateScrollFade = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      setShowBottomFade(false);
+      return;
+    }
+    const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowBottomFade(remaining > 6);
+  }, []);
+
+  // Register Tauri listener + keyboard handler exactly once.
   useEffect(() => {
     let cancelled = false;
     let unlisten: (() => void) | undefined;
@@ -124,6 +213,9 @@ function App() {
       cancelled = true;
       if (unlisten) unlisten();
       window.removeEventListener("keydown", onKeyDown);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -135,6 +227,37 @@ function App() {
       ? `${state.target}:${state.routeDetail}`
       : state.target
     : "";
+
+  const copyableText =
+    state.status === "error" ? state.error?.trim() ?? "" : state.output.trim();
+  const canCopy = isExpanded && copyableText.length > 0;
+
+  useEffect(() => {
+    setCopied(false);
+    if (!isExpanded) {
+      setShowBottomFade(false);
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => updateScrollFade());
+    return () => window.cancelAnimationFrame(raf);
+  }, [isExpanded, state.output, state.error, updateScrollFade]);
+
+  const handleCopy = () => {
+    if (!copyableText) return;
+    navigator.clipboard
+      .writeText(copyableText)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {});
+  };
 
   const handleBackdropClick = () => {
     if (isExpanded) {
@@ -161,19 +284,20 @@ function App() {
         {isVisible && (
           <motion.div
             key="beck-pill"
-            initial={{ opacity: 0, y: 12, scale: 0.97 }}
+            initial={{ opacity: 0, y: 10, scale: 0.975 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.97 }}
+            exit={{ opacity: 0, y: 6, scale: 0.975 }}
             transition={PILL_SPRING}
             onMouseDown={(e) => e.stopPropagation()}
             onMouseEnter={handleMouseEnter}
             onMouseLeave={handleMouseLeave}
-            className={`border border-[#27272a] bg-[#09090b] text-white transition-[width,border-radius,padding] duration-150 ${
+            className={`beck-surface group relative overflow-hidden border border-zinc-800/90 text-white transition-[width,border-radius,padding] duration-150 ease-out ${
               isExpanded
                 ? "w-full max-w-[496px] rounded-2xl px-4 py-3"
-                : "w-auto min-w-[220px] max-w-[496px] rounded-full px-4 py-2.5"
+                : "w-auto min-w-[228px] max-w-[496px] rounded-full px-4 py-2.5"
             }`}
           >
+            {/* Header row (structured to accommodate an optional top/bottom 1px progress hairline later) */}
             <div
               data-tauri-drag-region
               className="flex items-center justify-between gap-3"
@@ -197,6 +321,20 @@ function App() {
                   </>
                 )}
 
+                {state.status === "thinking" && (
+                  <>
+                    <ThinkingDots />
+                    <span className="shrink-0 text-[13px] font-medium tracking-tight text-white">
+                      {state.statusText || "Thinking…"}
+                    </span>
+                    {state.transcript && (
+                      <span className="truncate text-[12px] text-zinc-400">
+                        {state.transcript}
+                      </span>
+                    )}
+                  </>
+                )}
+
                 {state.status === "running" && (
                   <>
                     <PulseDot />
@@ -207,32 +345,53 @@ function App() {
                 )}
 
                 {state.status === "result" && (
-                  <span className="truncate text-[13px] font-medium text-white">
+                  <span className="truncate text-[13px] font-medium tracking-tight text-zinc-100">
                     {state.transcript || "Done"}
                   </span>
                 )}
 
                 {state.status === "error" && (
-                  <span className="text-[13px] font-medium text-white">
+                  <span className="text-[13px] font-medium tracking-tight text-zinc-100">
                     Error
                   </span>
                 )}
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 items-center gap-1.5">
                 {routeLabel && (
-                  <span className="rounded border border-[#27272a] bg-black px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-zinc-300">
+                  <span className="inline-flex items-center gap-1.5 rounded border border-zinc-800/90 bg-zinc-950/90 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-zinc-300">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${routeDotColor(
+                        state.target,
+                        state.routeDetail
+                      )}`}
+                      aria-hidden="true"
+                    />
                     {routeLabel}
                   </span>
                 )}
 
                 {state.status === "listening" && (
-                  <span className="font-mono text-[10px] text-zinc-500">
-                    Alt+Space
-                  </span>
+                  <span className="beck-kbd">Alt+Space</span>
+                )}
+
+                {canCopy && (
+                  <button
+                    type="button"
+                    onClick={handleCopy}
+                    aria-label="Copy response"
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-all ${
+                      copied
+                        ? "border-zinc-700 bg-zinc-900 text-zinc-100 opacity-100"
+                        : "border-transparent text-zinc-500 opacity-70 hover:border-zinc-800 hover:bg-zinc-900/90 hover:text-zinc-200 group-hover:opacity-100"
+                    }`}
+                  >
+                    {copied ? "Copied" : "Copy"}
+                  </button>
                 )}
 
                 {(isExpanded ||
+                  state.status === "thinking" ||
                   (state.status === "running" && state.target === "agy")) && (
                   <button
                     type="button"
@@ -247,34 +406,61 @@ function App() {
             </div>
 
             {isExpanded && (
-              <div className="mt-2.5 border-t border-[#27272a] pt-2.5">
-                <div className="beck-scroll max-h-72 overflow-y-auto select-text">
-                  {state.status === "error" ? (
-                    <pre className="m-0 whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-zinc-200">
-                      {state.error || "Unknown error"}
-                    </pre>
-                  ) : (
-                    <ResultBody
-                      text={state.output}
-                      isAgy={
-                        state.target === "agy" ||
-                        state.target.startsWith("agy:")
-                      }
+              <div className="mt-2.5 border-t border-white/[0.07] pt-2.5">
+                <div className="relative">
+                  <div
+                    ref={scrollRef}
+                    onScroll={updateScrollFade}
+                    className="beck-scroll max-h-72 overflow-y-auto select-text pr-0.5"
+                  >
+                    {state.status === "error" ? (
+                      <pre className="m-0 whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-zinc-200">
+                        {state.error || "Unknown error"}
+                      </pre>
+                    ) : (
+                      <ResultBody
+                        text={state.output}
+                        isAgy={
+                          state.target === "agy" ||
+                          state.target.startsWith("agy:")
+                        }
+                      />
+                    )}
+                  </div>
+
+                  {showBottomFade && (
+                    <div
+                      className="pointer-events-none absolute inset-x-0 bottom-0 h-7 bg-gradient-to-t from-[#09090b] via-[#09090b]/75 to-transparent"
+                      aria-hidden="true"
                     />
                   )}
                 </div>
 
-                <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#18181b] pt-2 font-mono text-[11px] text-zinc-500">
-                  <span>
-                    transcribe:{" "}
-                    {state.transcribeMs !== null
-                      ? `${state.transcribeMs}ms`
-                      : "-"}
-                    {" | "}
-                    action:{" "}
-                    {state.actionMs !== null ? `${state.actionMs}ms` : "-"}
+                <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/[0.06] pt-2 font-mono text-[11px] text-zinc-500">
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    {state.speaking && state.status === "result" && (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-[10px] uppercase tracking-wider text-zinc-300">
+                        <SpeakingBars />
+                        Speaking
+                      </span>
+                    )}
+                    <span className="beck-tabular truncate text-[10.5px] text-zinc-500">
+                      transcribe:{" "}
+                      {state.transcribeMs !== null
+                        ? `${state.transcribeMs}ms`
+                        : "-"}
+                      {" | "}
+                      action:{" "}
+                      {state.actionMs !== null ? `${state.actionMs}ms` : "-"}
+                    </span>
+                  </div>
+
+                  <span className="inline-flex shrink-0 items-center gap-1.5 text-[10px] text-zinc-500">
+                    <kbd className="beck-kbd">Esc</kbd>
+                    {state.speaking && state.status === "result" && (
+                      <span className="text-zinc-400">stop</span>
+                    )}
                   </span>
-                  <span className="text-zinc-600">Esc</span>
                 </div>
               </div>
             )}
