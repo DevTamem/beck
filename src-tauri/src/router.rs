@@ -407,6 +407,10 @@ pub fn wake_word_script_path() -> Result<PathBuf, String> {
     resolve_project_file("scripts/wake_word.py")
 }
 
+pub fn tts_script_path() -> Result<PathBuf, String> {
+    resolve_project_file("scripts/tts.py")
+}
+
 fn load_shortcuts(config_dir: Option<&Path>) -> Result<ShortcutsConfig, String> {
     let lock = SHORTCUTS_CACHE.get_or_init(|| {
         Mutex::new(ShortcutsCache {

@@ -1,6 +1,7 @@
 mod audio;
 mod mcp;
 mod router;
+mod tts;
 mod wakeword;
 mod win32;
 
@@ -9,6 +10,7 @@ use audio::{
     SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
 };
 use router::WhisperWorker;
+use tts::{TtsConfig, TtsEventKind, TtsManager};
 use wakeword::{WakeWordConfig, WakeWordManager};
 use serde::Serialize;
 use std::fs;
@@ -71,6 +73,8 @@ struct BeckState {
     config_dir: Mutex<Option<PathBuf>>,
     wakeword: WakeWordManager,
     wakeword_cfg: Mutex<WakeWordConfig>,
+    tts: TtsManager,
+    tts_cfg: Mutex<TtsConfig>,
     busy: AtomicBool,
     hovered: AtomicBool,
     cursor_ignored: AtomicBool,
@@ -89,6 +93,8 @@ impl Default for BeckState {
             config_dir: Mutex::new(None),
             wakeword: WakeWordManager::default(),
             wakeword_cfg: Mutex::new(WakeWordConfig::default()),
+            tts: TtsManager::default(),
+            tts_cfg: Mutex::new(TtsConfig::default()),
             busy: AtomicBool::new(false),
             hovered: AtomicBool::new(false),
             cursor_ignored: AtomicBool::new(true),
@@ -126,6 +132,17 @@ fn sync_escape_shortcut(app: &AppHandle, enable: bool) {
     });
 }
 
+fn refresh_escape_shortcut(app: &AppHandle) {
+    let state = app.state::<BeckState>();
+    let ui_needs_escape = state
+        .ui
+        .lock()
+        .map(|ui| matches!(ui.status.as_str(), "listening" | "running"))
+        .unwrap_or(false);
+    let want_escape = ui_needs_escape || state.tts.is_speaking();
+    sync_escape_shortcut(app, want_escape);
+}
+
 fn auto_dismiss_delay_ms(ui: &UiState) -> Option<u64> {
     match ui.status.as_str() {
         "result" => {
@@ -153,7 +170,7 @@ fn schedule_auto_dismiss(app: &AppHandle, delay_ms: u64) {
 
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let start = Instant::now();
+        let mut start = Instant::now();
         let target = Duration::from_millis(delay_ms);
         while start.elapsed() < target {
             let state = app_handle.state::<BeckState>();
@@ -163,12 +180,16 @@ fn schedule_auto_dismiss(app: &AppHandle, delay_ms: u64) {
             if state.hovered.load(Ordering::SeqCst) {
                 return;
             }
+            if state.tts.is_speaking() {
+                start = Instant::now();
+            }
             thread::sleep(Duration::from_millis(50));
         }
 
         let state = app_handle.state::<BeckState>();
         if state.dismiss_gen.load(Ordering::SeqCst) != generation
             || state.hovered.load(Ordering::SeqCst)
+            || state.tts.is_speaking()
         {
             return;
         }
@@ -188,7 +209,8 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
         ui.clone()
     };
 
-    let want_escape = matches!(snapshot.status.as_str(), "listening" | "running");
+    let want_escape = matches!(snapshot.status.as_str(), "listening" | "running")
+        || app.state::<BeckState>().tts.is_speaking();
     sync_escape_shortcut(app, want_escape);
 
     if snapshot.status == "idle" || snapshot.status == "listening" {
@@ -320,7 +342,11 @@ fn schedule_wake_resume(app: &AppHandle) {
             .lock()
             .map(|r| r.is_some())
             .unwrap_or(true);
-        if still_enabled && !state.busy.load(Ordering::SeqCst) && !is_recording {
+        if still_enabled
+            && !state.busy.load(Ordering::SeqCst)
+            && !is_recording
+            && !state.tts.is_speaking()
+        {
             state.wakeword.resume_now();
         }
     });
@@ -362,9 +388,35 @@ fn start_wakeword_worker_async(app: AppHandle, cfg_dir: PathBuf, cfg: WakeWordCo
     });
 }
 
+fn handle_tts_event(app: AppHandle, event: TtsEventKind) {
+    match event {
+        TtsEventKind::Ready => {}
+        TtsEventKind::Speaking => {
+            refresh_escape_shortcut(&app);
+        }
+        TtsEventKind::Done | TtsEventKind::Stopped | TtsEventKind::Error => {
+            refresh_escape_shortcut(&app);
+            schedule_wake_resume(&app);
+        }
+    }
+}
+
+fn start_tts_worker_async(app: AppHandle, cfg_dir: PathBuf, cfg: TtsConfig) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app_for_tts = app.clone();
+        let state = app.state::<BeckState>();
+        if let Err(err) = state.tts.start(&cfg_dir, &cfg, move |evt| {
+            handle_tts_event(app_for_tts.clone(), evt);
+        }) {
+            eprintln!("Failed to start TTS worker: {err}");
+        }
+    });
+}
+
 fn dismiss_internal(app: &AppHandle) {
     let state = app.state::<BeckState>();
     state.run_gen.fetch_add(1, Ordering::SeqCst);
+    state.tts.stop_speaking();
     abort_active_agy(app, false);
     let active_handle = take_active_recorder(app, None);
     state.busy.store(false, Ordering::SeqCst);
@@ -391,6 +443,7 @@ fn shutdown_worker(app: &AppHandle) {
     if state.escape_registered.swap(false, Ordering::SeqCst) {
         let _ = app.global_shortcut().unregister(escape_shortcut());
     }
+    state.tts.shutdown(true);
     state.wakeword.stop(true);
     abort_active_agy(app, true);
     if let Some(handle) = take_active_recorder(app, None) {
@@ -524,8 +577,12 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
             return;
         }
 
+        let mut started_tts = false;
         match route_result {
             Ok(outcome) => {
+                let target_for_tts = outcome.target.clone();
+                let output_for_tts = outcome.output.clone();
+
                 update_and_emit(&app, |ui| {
                     ui.status = "result".to_string();
                     ui.status_text = None;
@@ -535,6 +592,38 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
                     ui.action_ms = Some(outcome.elapsed_ms as u64);
                     ui.error = None;
                 });
+
+                let tts_cfg = app
+                    .state::<BeckState>()
+                    .tts_cfg
+                    .lock()
+                    .map(|c| c.clone())
+                    .unwrap_or_default();
+
+                let should_speak =
+                    tts_cfg.enabled && (target_for_tts != "local" || tts_cfg.speak_local_actions);
+                if !tts_cfg.enabled {
+                    eprintln!("[tts] skipped speak: disabled in tts.json");
+                } else if !should_speak {
+                    eprintln!(
+                        "[tts] skipped speak: target='{target_for_tts}' with speak_local_actions=false"
+                    );
+                } else {
+                    let spoken = tts::sanitize_for_speech(&output_for_tts, tts_cfg.max_chars);
+                    if spoken.is_empty() {
+                        eprintln!(
+                            "[tts] skipped speak: sanitize_for_speech returned empty string (raw_chars={})",
+                            output_for_tts.chars().count()
+                        );
+                    } else if app
+                        .state::<BeckState>()
+                        .tts
+                        .speak(&spoken, &tts_cfg.voice, tts_cfg.speed)
+                    {
+                        started_tts = true;
+                        refresh_escape_shortcut(&app);
+                    }
+                }
             }
             Err(err) => {
                 update_and_emit(&app, |ui| {
@@ -547,7 +636,9 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
 
         if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
             app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
-            schedule_wake_resume(&app);
+            if !started_tts {
+                schedule_wake_resume(&app);
+            }
         }
     });
 }
@@ -653,6 +744,7 @@ fn toggle_recording_internal(app: AppHandle) {
         return;
     }
 
+    state.tts.stop_speaking();
     state.wakeword.cancel_pending_resume();
     state.busy.store(true, Ordering::SeqCst);
     let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -801,6 +893,7 @@ pub fn run() {
             }
 
             let mut initial_wake_enabled = false;
+            let mut initial_tts_enabled = false;
             if let Ok(cfg_dir) = app.path().app_config_dir() {
                 if let Err(err) = router::ensure_default_shortcuts(&cfg_dir) {
                     eprintln!("Failed to initialize shortcuts.json: {err}");
@@ -820,11 +913,21 @@ pub fn run() {
                 if let Ok(mut slot) = app.state::<BeckState>().wakeword_cfg.lock() {
                     *slot = ww_cfg.clone();
                 }
+
+                let tts_cfg = tts::ensure_default_tts_config(&cfg_dir);
+                initial_tts_enabled = tts_cfg.enabled;
+                if let Ok(mut slot) = app.state::<BeckState>().tts_cfg.lock() {
+                    *slot = tts_cfg.clone();
+                }
+
                 if let Ok(mut slot) = app.state::<BeckState>().config_dir.lock() {
                     *slot = Some(cfg_dir.clone());
                 }
                 if ww_cfg.enabled {
-                    start_wakeword_worker_async(handle.clone(), cfg_dir, ww_cfg);
+                    start_wakeword_worker_async(handle.clone(), cfg_dir.clone(), ww_cfg);
+                }
+                if tts_cfg.enabled {
+                    start_tts_worker_async(handle.clone(), cfg_dir, tts_cfg);
                 }
             }
 
@@ -837,6 +940,9 @@ pub fn run() {
             let wakeword_item = CheckMenuItemBuilder::with_id("wakeword", "Wake Word")
                 .checked(initial_wake_enabled)
                 .build(app)?;
+            let tts_item = CheckMenuItemBuilder::with_id("tts", "Voice Replies")
+                .checked(initial_tts_enabled)
+                .build(app)?;
             let autostart_item = CheckMenuItemBuilder::with_id("autostart", "Launch at Startup")
                 .checked(autostart_enabled)
                 .build(app)?;
@@ -847,6 +953,7 @@ pub fn run() {
                 .item(&open_shortcuts_item)
                 .item(&open_config_folder_item)
                 .item(&wakeword_item)
+                .item(&tts_item)
                 .item(&autostart_item)
                 .separator()
                 .item(&quit_item)
@@ -854,6 +961,7 @@ pub fn run() {
 
             let autostart_item_for_menu = autostart_item.clone();
             let wakeword_item_for_menu = wakeword_item.clone();
+            let tts_item_for_menu = tts_item.clone();
             let mut tray_builder = TrayIconBuilder::new()
                 .tooltip("Beck")
                 .menu(&tray_menu)
@@ -878,6 +986,30 @@ pub fn run() {
                                 let app_for_stop = app.clone();
                                 tauri::async_runtime::spawn_blocking(move || {
                                     app_for_stop.state::<BeckState>().wakeword.stop(false);
+                                });
+                            }
+                        }
+                    }
+                    "tts" => {
+                        let state = app.state::<BeckState>();
+                        let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
+                        let next_cfg = state.tts_cfg.lock().ok().map(|mut cfg| {
+                            cfg.enabled = !cfg.enabled;
+                            cfg.clone()
+                        });
+                        if let (Some(dir), Some(cfg)) = (cfg_dir, next_cfg) {
+                            if let Err(err) = tts::save_tts_config(&dir, &cfg) {
+                                eprintln!("Failed to save tts.json: {err}");
+                            }
+                            let _ = tts_item_for_menu.set_checked(cfg.enabled);
+                            if cfg.enabled {
+                                start_tts_worker_async(app.clone(), dir, cfg);
+                            } else {
+                                let app_for_stop = app.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    app_for_stop.state::<BeckState>().tts.shutdown(false);
+                                    refresh_escape_shortcut(&app_for_stop);
+                                    schedule_wake_resume(&app_for_stop);
                                 });
                             }
                         }
