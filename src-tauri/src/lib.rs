@@ -4,7 +4,10 @@ mod router;
 mod wakeword;
 mod win32;
 
-use audio::RecordingHandle;
+use audio::{
+    RecordingHandle, RecordingMonitor, MAX_RECORDING_MS, MIN_SPEECH_MS, NO_SPEECH_TIMEOUT_MS,
+    SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
+};
 use router::WhisperWorker;
 use wakeword::{WakeWordConfig, WakeWordManager};
 use serde::Serialize;
@@ -62,7 +65,7 @@ impl Default for UiState {
 
 struct BeckState {
     ui: Mutex<UiState>,
-    recorder: Mutex<Option<RecordingHandle>>,
+    recorder: Mutex<Option<(u64, RecordingHandle)>>,
     worker: Mutex<Option<WhisperWorker>>,
     active_agy_pid: Mutex<Option<u32>>,
     config_dir: Mutex<Option<PathBuf>>,
@@ -250,20 +253,18 @@ fn position_pill(window: &WebviewWindow) {
     let _ = window.set_position(PhysicalPosition::new(x, y.max(work.position.y)));
 }
 
-fn cancel_recording_if_active(app: &AppHandle) {
+fn take_active_recorder(app: &AppHandle, expected_session: Option<u64>) -> Option<RecordingHandle> {
     let state = app.state::<BeckState>();
-    let active_handle = state
-        .recorder
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take());
-
-    if let Some(handle) = active_handle {
-        tauri::async_runtime::spawn_blocking(move || {
-            if let Ok(wav_path) = handle.stop() {
-                let _ = fs::remove_file(wav_path);
+    let mut guard = state.recorder.lock().ok()?;
+    match expected_session {
+        Some(expected) => {
+            if guard.as_ref().map(|(sid, _)| *sid) == Some(expected) {
+                guard.take().map(|(_, handle)| handle)
+            } else {
+                None
             }
-        });
+        }
+        None => guard.take().map(|(_, handle)| handle),
     }
 }
 
@@ -365,14 +366,24 @@ fn dismiss_internal(app: &AppHandle) {
     let state = app.state::<BeckState>();
     state.run_gen.fetch_add(1, Ordering::SeqCst);
     abort_active_agy(app, false);
-    cancel_recording_if_active(app);
+    let active_handle = take_active_recorder(app, None);
     state.busy.store(false, Ordering::SeqCst);
     update_and_emit(app, |ui| {
         ui.status = "idle".to_string();
         ui.status_text = None;
         ui.error = None;
     });
-    schedule_wake_resume(app);
+
+    if let Some(handle) = active_handle {
+        // Drop the cpal stream completely before scheduling wake-word RESUME.
+        let app_for_resume = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            handle.stop_and_discard();
+            schedule_wake_resume(&app_for_resume);
+        });
+    } else {
+        schedule_wake_resume(app);
+    }
 }
 
 fn shutdown_worker(app: &AppHandle) {
@@ -382,7 +393,9 @@ fn shutdown_worker(app: &AppHandle) {
     }
     state.wakeword.stop(true);
     abort_active_agy(app, true);
-    cancel_recording_if_active(app);
+    if let Some(handle) = take_active_recorder(app, None) {
+        handle.stop_and_discard();
+    }
     if let Ok(mut slot) = state.worker.lock() {
         if let Some(mut worker) = slot.take() {
             worker.shutdown();
@@ -428,126 +441,214 @@ fn prewarm_worker(app: AppHandle) {
     });
 }
 
-fn toggle_recording_internal(app: AppHandle) {
+fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
     let state = app.state::<BeckState>();
+    state.busy.store(true, Ordering::SeqCst);
+    let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    update_and_emit(&app, |ui| {
+        ui.status = "transcribing".to_string();
+        ui.status_text = None;
+        ui.error = None;
+    });
 
-    let active_handle = {
-        let mut recorder = match state.recorder.lock() {
-            Ok(guard) => guard,
-            Err(_) => return,
+    tauri::async_runtime::spawn_blocking(move || {
+        let wav_path = match handle.stop() {
+            Ok(path) => path,
+            Err(err) => {
+                let state = app.state::<BeckState>();
+                if state.run_gen.load(Ordering::SeqCst) == my_run {
+                    update_and_emit(&app, |ui| {
+                        ui.status = "error".to_string();
+                        ui.error = Some(err);
+                    });
+                    state.busy.store(false, Ordering::SeqCst);
+                    schedule_wake_resume(&app);
+                }
+                return;
+            }
         };
-        recorder.take()
-    };
 
-    if let Some(handle) = active_handle {
-        state.busy.store(true, Ordering::SeqCst);
-        let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let transcribe_res = {
+            let state = app.state::<BeckState>();
+            match state.worker.lock() {
+                Ok(mut slot) => router::transcribe_with_worker(&mut slot, &wav_path),
+                Err(_) => Err("Failed to lock Whisper worker".to_string()),
+            }
+        };
+        let _ = fs::remove_file(&wav_path);
+
+        if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
+            return;
+        }
+
+        let (transcript, transcribe_ms) = match transcribe_res {
+            Ok(res) => res,
+            Err(err) => {
+                update_and_emit(&app, |ui| {
+                    ui.status = "error".to_string();
+                    ui.worker_ready = false;
+                    ui.error = Some(err);
+                });
+                app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
+                schedule_wake_resume(&app);
+                return;
+            }
+        };
+
+        let cfg_dir = app
+            .state::<BeckState>()
+            .config_dir
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let (predicted_target, predicted_detail) =
+            router::predict_target(&transcript, cfg_dir.as_deref());
         update_and_emit(&app, |ui| {
-            ui.status = "transcribing".to_string();
+            ui.status = "running".to_string();
             ui.status_text = None;
+            ui.worker_ready = true;
+            ui.transcript = transcript.clone();
+            ui.transcribe_ms = Some(transcribe_ms as u64);
+            ui.action_ms = None;
+            ui.target = predicted_target.to_string();
+            ui.route_detail = predicted_detail.to_string();
             ui.error = None;
         });
 
-        tauri::async_runtime::spawn_blocking(move || {
-            let wav_path = match handle.stop() {
-                Ok(path) => path,
-                Err(err) => {
-                    let state = app.state::<BeckState>();
-                    if state.run_gen.load(Ordering::SeqCst) == my_run {
-                        update_and_emit(&app, |ui| {
-                            ui.status = "error".to_string();
-                            ui.error = Some(err);
-                        });
-                        state.busy.store(false, Ordering::SeqCst);
+        let route_result = {
+            let state = app.state::<BeckState>();
+            router::route_transcript(&transcript, &state.active_agy_pid, cfg_dir.as_deref())
+        };
+
+        if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
+            return;
+        }
+
+        match route_result {
+            Ok(outcome) => {
+                update_and_emit(&app, |ui| {
+                    ui.status = "result".to_string();
+                    ui.status_text = None;
+                    ui.target = outcome.target;
+                    ui.route_detail = outcome.detail;
+                    ui.output = outcome.output;
+                    ui.action_ms = Some(outcome.elapsed_ms as u64);
+                    ui.error = None;
+                });
+            }
+            Err(err) => {
+                update_and_emit(&app, |ui| {
+                    ui.status = "error".to_string();
+                    ui.status_text = None;
+                    ui.error = Some(err);
+                });
+            }
+        }
+
+        if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
+            app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
+            schedule_wake_resume(&app);
+        }
+    });
+}
+
+fn cancel_no_speech_session(app: AppHandle, session_id: u64) {
+    let Some(handle) = take_active_recorder(&app, Some(session_id)) else {
+        return;
+    };
+
+    let state = app.state::<BeckState>();
+    state.run_gen.fetch_add(1, Ordering::SeqCst);
+    state.busy.store(false, Ordering::SeqCst);
+    update_and_emit(&app, |ui| {
+        ui.status = "idle".to_string();
+        ui.status_text = None;
+        ui.error = None;
+    });
+
+    // Drop cpal stream completely before resuming wake_word.py.
+    handle.stop_and_discard();
+    schedule_wake_resume(&app);
+}
+
+fn spawn_silence_watcher(app: AppHandle, session_id: u64, monitor: RecordingMonitor) {
+    const SPEECH_DIP_RESET_MS: u64 = 250;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let mut last_tick = started;
+        let mut speech_ms: u64 = 0;
+        let mut quiet_ms_before_arm: u64 = 0;
+        let mut speech_armed = false;
+        let mut last_speech_at: Option<Instant> = None;
+
+        loop {
+            thread::sleep(Duration::from_millis(30));
+
+            if monitor.is_stopped()
+                || app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != session_id
+            {
+                return;
+            }
+
+            let now = Instant::now();
+            let dt = now.duration_since(last_tick).as_millis() as u64;
+            last_tick = now;
+
+            if monitor.take_peak_rms() >= SPEECH_RMS_THRESHOLD {
+                speech_ms = speech_ms.saturating_add(dt);
+                quiet_ms_before_arm = 0;
+                last_speech_at = Some(now);
+                if speech_ms >= MIN_SPEECH_MS {
+                    speech_armed = true;
+                }
+            } else if !speech_armed && speech_ms > 0 {
+                quiet_ms_before_arm = quiet_ms_before_arm.saturating_add(dt);
+                if quiet_ms_before_arm > SPEECH_DIP_RESET_MS {
+                    speech_ms = 0;
+                    quiet_ms_before_arm = 0;
+                }
+            }
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            if elapsed_ms >= MAX_RECORDING_MS {
+                if speech_armed {
+                    if let Some(handle) = take_active_recorder(&app, Some(session_id)) {
+                        finish_recording_and_transcribe(app, handle);
                     }
-                    return;
+                } else {
+                    cancel_no_speech_session(app, session_id);
                 }
-            };
-
-            let transcribe_res = {
-                let state = app.state::<BeckState>();
-                match state.worker.lock() {
-                    Ok(mut slot) => router::transcribe_with_worker(&mut slot, &wav_path),
-                    Err(_) => Err("Failed to lock Whisper worker".to_string()),
-                }
-            };
-            let _ = fs::remove_file(&wav_path);
-
-            if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
                 return;
             }
 
-            let (transcript, transcribe_ms) = match transcribe_res {
-                Ok(res) => res,
-                Err(err) => {
-                    update_and_emit(&app, |ui| {
-                        ui.status = "error".to_string();
-                        ui.worker_ready = false;
-                        ui.error = Some(err);
-                    });
-                    app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-
-            let cfg_dir = app
-                .state::<BeckState>()
-                .config_dir
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            let (predicted_target, predicted_detail) =
-                router::predict_target(&transcript, cfg_dir.as_deref());
-            update_and_emit(&app, |ui| {
-                ui.status = "running".to_string();
-                ui.status_text = None;
-                ui.worker_ready = true;
-                ui.transcript = transcript.clone();
-                ui.transcribe_ms = Some(transcribe_ms as u64);
-                ui.action_ms = None;
-                ui.target = predicted_target.to_string();
-                ui.route_detail = predicted_detail.to_string();
-                ui.error = None;
-            });
-
-            let route_result = {
-                let state = app.state::<BeckState>();
-                router::route_transcript(&transcript, &state.active_agy_pid, cfg_dir.as_deref())
-            };
-
-            if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
+            if !speech_armed && elapsed_ms >= NO_SPEECH_TIMEOUT_MS {
+                cancel_no_speech_session(app, session_id);
                 return;
             }
 
-            match route_result {
-                Ok(outcome) => {
-                    update_and_emit(&app, |ui| {
-                        ui.status = "result".to_string();
-                        ui.status_text = None;
-                        ui.target = outcome.target;
-                        ui.route_detail = outcome.detail;
-                        ui.output = outcome.output;
-                        ui.action_ms = Some(outcome.elapsed_ms as u64);
-                        ui.error = None;
-                    });
-                }
-                Err(err) => {
-                    update_and_emit(&app, |ui| {
-                        ui.status = "error".to_string();
-                        ui.status_text = None;
-                        ui.error = Some(err);
-                    });
+            if speech_armed {
+                if let Some(last) = last_speech_at {
+                    if now.duration_since(last).as_millis() as u64 >= TRAILING_SILENCE_MS {
+                        if let Some(handle) = take_active_recorder(&app, Some(session_id)) {
+                            finish_recording_and_transcribe(app, handle);
+                        }
+                        return;
+                    }
                 }
             }
+        }
+    });
+}
 
-            if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
-                app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
-                schedule_wake_resume(&app);
-            }
-        });
+fn toggle_recording_internal(app: AppHandle) {
+    if let Some(handle) = take_active_recorder(&app, None) {
+        finish_recording_and_transcribe(app, handle);
         return;
     }
 
+    let state = app.state::<BeckState>();
     if state.busy.load(Ordering::SeqCst) {
         return;
     }
@@ -581,15 +682,16 @@ fn toggle_recording_internal(app: AppHandle) {
             Ok(handle) => {
                 let state = app.state::<BeckState>();
                 if state.run_gen.load(Ordering::SeqCst) != my_run {
-                    if let Ok(wav_path) = handle.stop() {
-                        let _ = fs::remove_file(wav_path);
-                    }
+                    handle.stop_and_discard();
+                    schedule_wake_resume(&app);
                     return;
                 }
+                let monitor = handle.monitor();
                 if let Ok(mut recorder) = state.recorder.lock() {
-                    *recorder = Some(handle);
+                    *recorder = Some((my_run, handle));
                 }
                 state.busy.store(false, Ordering::SeqCst);
+                spawn_silence_watcher(app.clone(), my_run, monitor);
             }
             Err(err) => {
                 let state = app.state::<BeckState>();
@@ -599,6 +701,7 @@ fn toggle_recording_internal(app: AppHandle) {
                         ui.error = Some(err);
                     });
                     state.busy.store(false, Ordering::SeqCst);
+                    schedule_wake_resume(&app);
                 }
             }
         }
