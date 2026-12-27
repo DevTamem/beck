@@ -490,7 +490,14 @@ fn toggle_recording_internal(app: AppHandle) {
                 }
             };
 
-            let (predicted_target, predicted_detail) = router::predict_target(&transcript);
+            let cfg_dir = app
+                .state::<BeckState>()
+                .config_dir
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let (predicted_target, predicted_detail) =
+                router::predict_target(&transcript, cfg_dir.as_deref());
             update_and_emit(&app, |ui| {
                 ui.status = "running".to_string();
                 ui.status_text = None;
@@ -505,7 +512,6 @@ fn toggle_recording_internal(app: AppHandle) {
 
             let route_result = {
                 let state = app.state::<BeckState>();
-                let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
                 router::route_transcript(&transcript, &state.active_agy_pid, cfg_dir.as_deref())
             };
 
@@ -693,6 +699,9 @@ pub fn run() {
 
             let mut initial_wake_enabled = false;
             if let Ok(cfg_dir) = app.path().app_config_dir() {
+                if let Err(err) = router::ensure_default_shortcuts(&cfg_dir) {
+                    eprintln!("Failed to initialize shortcuts.json: {err}");
+                }
                 let desktop = app.path().desktop_dir().ok();
                 let documents = app.path().document_dir().ok();
                 if let Err(err) = mcp::ensure_default_mcp_profiles(
@@ -771,16 +780,24 @@ pub fn run() {
                         }
                     }
                     "open_shortcuts" => {
-                        match router::shortcuts_file_path() {
-                            Ok(path) => {
-                                if let Err(err) = app
-                                    .opener()
-                                    .open_path(path.to_string_lossy().to_string(), None::<&str>)
-                                {
-                                    eprintln!("Failed to open shortcuts.json: {err}");
+                        let cfg_dir = app
+                            .state::<BeckState>()
+                            .config_dir
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(dir) = cfg_dir {
+                            match router::ensure_default_shortcuts(&dir) {
+                                Ok(path) => {
+                                    if let Err(err) = app
+                                        .opener()
+                                        .open_path(path.to_string_lossy().to_string(), None::<&str>)
+                                    {
+                                        eprintln!("Failed to open shortcuts.json: {err}");
+                                    }
                                 }
+                                Err(err) => eprintln!("Failed to prepare shortcuts.json: {err}"),
                             }
-                            Err(err) => eprintln!("Failed to locate shortcuts.json: {err}"),
                         }
                     }
                     "open_config_folder" => {

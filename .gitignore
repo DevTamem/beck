@@ -7,15 +7,28 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
+# Dependencies & build artifacts
 node_modules
 dist
 dist-ssr
+src-tauri/target/
+
+# Runtime config, secrets & model files
 *.local
+.env*
+shortcuts.json
 mcp.json
 mcp-files.json
 mcp-web.json
+memory.json
 wakeword.json
 *.onnx
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
 
 # Editor directories and files
 .vscode/*

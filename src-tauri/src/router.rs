@@ -369,15 +369,45 @@ fn validate_shortcuts_config(cfg: &ShortcutsConfig) -> Result<(), String> {
     Ok(())
 }
 
-pub fn shortcuts_file_path() -> Result<PathBuf, String> {
-    resolve_project_file("shortcuts.json")
+const DEFAULT_SHORTCUTS_JSON: &str = r#"{
+  "open": {
+    "spotify": "spotify:",
+    "discord": {
+      "cmd": "%LOCALAPPDATA%\\Discord\\Update.exe",
+      "args": ["--processStart", "Discord.exe"]
+    },
+    "chrome": "chrome",
+    "youtube": "https://www.youtube.com"
+  },
+  "kill_allowlist": {
+    "spotify": "Spotify.exe",
+    "discord": "Discord.exe",
+    "chrome": "chrome.exe"
+  }
+}
+"#;
+
+pub fn shortcuts_file_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("shortcuts.json")
+}
+
+pub fn ensure_default_shortcuts(config_dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("Failed to create Beck config directory: {e}"))?;
+    let path = shortcuts_file_path(config_dir);
+    if !path.is_file() {
+        fs::write(&path, DEFAULT_SHORTCUTS_JSON)
+            .map_err(|e| format!("Failed to write default shortcuts.json: {e}"))?;
+    }
+    let _ = load_shortcuts(Some(config_dir));
+    Ok(path)
 }
 
 pub fn wake_word_script_path() -> Result<PathBuf, String> {
     resolve_project_file("scripts/wake_word.py")
 }
 
-fn load_shortcuts() -> Result<ShortcutsConfig, String> {
+fn load_shortcuts(config_dir: Option<&Path>) -> Result<ShortcutsConfig, String> {
     let lock = SHORTCUTS_CACHE.get_or_init(|| {
         Mutex::new(ShortcutsCache {
             path: None,
@@ -389,6 +419,14 @@ fn load_shortcuts() -> Result<ShortcutsConfig, String> {
     let mut cache = lock
         .lock()
         .map_err(|_| "Failed to lock shortcuts cache".to_string())?;
+
+    if let Some(dir) = config_dir {
+        let target = shortcuts_file_path(dir);
+        if cache.path.as_ref() != Some(&target) {
+            cache.path = Some(target);
+            cache.mtime = None;
+        }
+    }
 
     let path = match &cache.path {
         Some(p) => p.clone(),
@@ -762,7 +800,7 @@ pub fn classify_mcp_profile(raw_transcript: &str, normalized: &str) -> McpProfil
     }
 }
 
-pub fn predict_target(transcript: &str) -> (&'static str, &'static str) {
+pub fn predict_target(transcript: &str, config_dir: Option<&Path>) -> (&'static str, &'static str) {
     let (normalized, _) = normalize_transcript(transcript);
     if normalized.is_empty() {
         return ("local", "ignored");
@@ -773,7 +811,7 @@ pub fn predict_target(transcript: &str) -> (&'static str, &'static str) {
     if is_single_word_filler(&normalized) {
         return ("local", "ignored");
     }
-    if let Ok(shortcuts) = load_shortcuts() {
+    if let Ok(shortcuts) = load_shortcuts(config_dir) {
         if let Some(app) = normalized.strip_prefix("open ") {
             if find_case_insensitive(&shortcuts.open, app).is_some() {
                 return ("local", "open");
@@ -891,7 +929,7 @@ pub fn route_transcript(
         });
     }
 
-    let shortcuts = load_shortcuts()?;
+    let shortcuts = load_shortcuts(mcp_workspace_dir)?;
 
     if let Some(app) = normalized.strip_prefix("open ") {
         if let Some(target) = find_case_insensitive(&shortcuts.open, app) {
