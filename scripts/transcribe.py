@@ -19,7 +19,7 @@ if hasattr(sys.stdin, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
 
 INITIAL_PROMPT = (
-    "What time is it? Today's date. Play, pause, next, previous, mute, unmute, "
+    "Beck. What time is it? Today's date. Play, pause, next, previous, mute, unmute, "
     "volume, sleep, lock, open, kill, Spotify, Discord, YouTube, GitHub, Google, Rust."
 )
 
