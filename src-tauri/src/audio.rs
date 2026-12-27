@@ -2,12 +2,23 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
 use hound::{SampleFormat as WavSampleFormat, WavSpec, WavWriter};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+/// Normalized f32 RMS threshold (0.0..=1.0) above which audio counts as speech.
+pub const SPEECH_RMS_THRESHOLD: f32 = 0.010;
+/// Cancel cleanly if no speech is detected within this many milliseconds of starting.
+pub const NO_SPEECH_TIMEOUT_MS: u64 = 4_000;
+/// Minimum accumulated speech above threshold before arming trailing-silence auto-stop.
+pub const MIN_SPEECH_MS: u64 = 120;
+/// Continuous silence after speech before automatically stopping and transcribing.
+pub const TRAILING_SILENCE_MS: u64 = 1_400;
+/// Hard cap on recording duration so a noisy room never records indefinitely.
+pub const MAX_RECORDING_MS: u64 = 20_000;
 
 fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
     if src_rate == dst_rate || samples.len() < 2 {
@@ -31,29 +42,74 @@ fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> 
     out
 }
 
+#[derive(Clone)]
+pub struct RecordingMonitor {
+    stop_flag: Arc<AtomicBool>,
+    latest_rms_bits: Arc<AtomicU32>,
+}
+
+impl RecordingMonitor {
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
+
+    /// Returns the peak normalized RMS observed since the previous poll and resets it to 0.0.
+    pub fn take_peak_rms(&self) -> f32 {
+        f32::from_bits(self.latest_rms_bits.swap(0, Ordering::Relaxed))
+    }
+}
+
 pub struct RecordingHandle {
     stop_flag: Arc<AtomicBool>,
-    join_handle: Option<JoinHandle<Result<PathBuf, String>>>,
+    discard_flag: Arc<AtomicBool>,
+    latest_rms_bits: Arc<AtomicU32>,
+    join_handle: Option<JoinHandle<Result<Option<PathBuf>, String>>>,
 }
 
 impl RecordingHandle {
+    pub fn monitor(&self) -> RecordingMonitor {
+        RecordingMonitor {
+            stop_flag: Arc::clone(&self.stop_flag),
+            latest_rms_bits: Arc::clone(&self.latest_rms_bits),
+        }
+    }
+
+    /// Stops recording, ensures the `cpal` input stream is fully dropped, and writes a 16 kHz WAV.
     pub fn stop(mut self) -> Result<PathBuf, String> {
         self.stop_flag.store(true, Ordering::Relaxed);
         match self.join_handle.take() {
-            Some(handle) => handle
+            Some(handle) => match handle
                 .join()
-                .map_err(|_| "Recording thread panicked".to_string())?,
+                .map_err(|_| "Recording thread panicked".to_string())??
+            {
+                Some(path) => Ok(path),
+                None => Err("Recording was discarded".to_string()),
+            },
             None => Err("Recording already stopped".to_string()),
+        }
+    }
+
+    /// Stops recording, ensures the `cpal` input stream is fully dropped, and discards audio without writing a WAV.
+    pub fn stop_and_discard(mut self) {
+        self.discard_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
         }
     }
 }
 
 pub fn start_recording() -> Result<RecordingHandle, String> {
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let discard_flag = Arc::new(AtomicBool::new(false));
+    let latest_rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+
     let thread_stop = Arc::clone(&stop_flag);
+    let thread_discard = Arc::clone(&discard_flag);
+    let callback_rms = Arc::clone(&latest_rms_bits);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
-    let join_handle = thread::spawn(move || -> Result<PathBuf, String> {
+    let join_handle = thread::spawn(move || -> Result<Option<PathBuf>, String> {
         let host = cpal::default_host();
         let device = match host.default_input_device() {
             Some(dev) => dev,
@@ -106,12 +162,20 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             SampleFormat::F32 => device.build_input_stream(
                 config,
                 move |data: &[f32], _| {
+                    let mut sum_sq = 0.0f32;
+                    let mut count = 0usize;
                     if let Ok(mut buf) = samples_writer.lock() {
                         for frame in data.chunks(channels.max(1)) {
                             let sum: f32 = frame.iter().copied().sum();
                             let mono = (sum / frame.len() as f32).clamp(-1.0, 1.0);
+                            sum_sq += mono * mono;
+                            count += 1;
                             buf.push((mono * i16::MAX as f32) as i16);
                         }
+                    }
+                    if count > 0 {
+                        let rms = (sum_sq / count as f32).sqrt();
+                        callback_rms.fetch_max(rms.to_bits(), Ordering::Relaxed);
                     }
                 },
                 err_fn,
@@ -120,11 +184,21 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             SampleFormat::I16 => device.build_input_stream(
                 config,
                 move |data: &[i16], _| {
+                    let mut sum_sq = 0.0f32;
+                    let mut count = 0usize;
                     if let Ok(mut buf) = samples_writer.lock() {
                         for frame in data.chunks(channels.max(1)) {
                             let sum: i32 = frame.iter().map(|&s| s as i32).sum();
-                            buf.push((sum / frame.len() as i32) as i16);
+                            let mono_i16 = (sum / frame.len() as i32) as i16;
+                            let norm = (mono_i16 as f32) / 32768.0;
+                            sum_sq += norm * norm;
+                            count += 1;
+                            buf.push(mono_i16);
                         }
+                    }
+                    if count > 0 {
+                        let rms = (sum_sq / count as f32).sqrt();
+                        callback_rms.fetch_max(rms.to_bits(), Ordering::Relaxed);
                     }
                 },
                 err_fn,
@@ -133,11 +207,21 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             SampleFormat::U16 => device.build_input_stream(
                 config,
                 move |data: &[u16], _| {
+                    let mut sum_sq = 0.0f32;
+                    let mut count = 0usize;
                     if let Ok(mut buf) = samples_writer.lock() {
                         for frame in data.chunks(channels.max(1)) {
                             let sum: i32 = frame.iter().map(|&s| s as i32 - 32768).sum();
-                            buf.push((sum / frame.len() as i32) as i16);
+                            let mono_i16 = (sum / frame.len() as i32) as i16;
+                            let norm = (mono_i16 as f32) / 32768.0;
+                            sum_sq += norm * norm;
+                            count += 1;
+                            buf.push(mono_i16);
                         }
+                    }
+                    if count > 0 {
+                        let rms = (sum_sq / count as f32).sqrt();
+                        callback_rms.fetch_max(rms.to_bits(), Ordering::Relaxed);
                     }
                 },
                 err_fn,
@@ -146,11 +230,21 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             SampleFormat::I32 => device.build_input_stream(
                 config,
                 move |data: &[i32], _| {
+                    let mut sum_sq = 0.0f32;
+                    let mut count = 0usize;
                     if let Ok(mut buf) = samples_writer.lock() {
                         for frame in data.chunks(channels.max(1)) {
                             let sum: i64 = frame.iter().map(|&s| (s >> 16) as i64).sum();
-                            buf.push((sum / frame.len() as i64) as i16);
+                            let mono_i16 = (sum / frame.len() as i64) as i16;
+                            let norm = (mono_i16 as f32) / 32768.0;
+                            sum_sq += norm * norm;
+                            count += 1;
+                            buf.push(mono_i16);
                         }
+                    }
+                    if count > 0 {
+                        let rms = (sum_sq / count as f32).sqrt();
+                        callback_rms.fetch_max(rms.to_bits(), Ordering::Relaxed);
                     }
                 },
                 err_fn,
@@ -184,7 +278,12 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             thread::sleep(Duration::from_millis(20));
         }
 
+        // Always drop the cpal stream before returning so the OS mic device is released.
         drop(stream);
+
+        if thread_discard.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
 
         let recorded = samples
             .lock()
@@ -220,12 +319,14 @@ pub fn start_recording() -> Result<RecordingHandle, String> {
             .finalize()
             .map_err(|e| format!("Failed to finalize WAV file: {e}"))?;
 
-        Ok(wav_path)
+        Ok(Some(wav_path))
     });
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(RecordingHandle {
             stop_flag,
+            discard_flag,
+            latest_rms_bits,
             join_handle: Some(join_handle),
         }),
         Ok(Err(e)) => {
