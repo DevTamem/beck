@@ -14,6 +14,8 @@ dist-ssr
 mcp.json
 mcp-files.json
 mcp-web.json
+wakeword.json
+*.onnx
 
 # Editor directories and files
 .vscode/*
