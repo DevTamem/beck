@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion } from "motion/react";
+import { ResultBody } from "./components/ResultBody";
 import "./App.css";
 
 interface UiState {
@@ -130,7 +131,7 @@ function App() {
   const isVisible = state.status !== "idle";
   const isExpanded = state.status === "result" || state.status === "error";
   const routeLabel = state.target
-    ? state.routeDetail && state.target === "local"
+    ? state.routeDetail
       ? `${state.target}:${state.routeDetail}`
       : state.target
     : "";
@@ -247,12 +248,20 @@ function App() {
 
             {isExpanded && (
               <div className="mt-2.5 border-t border-[#27272a] pt-2.5">
-                <div className="beck-scroll max-h-[220px] overflow-y-auto select-text">
-                  <pre className="m-0 whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-zinc-200">
-                    {state.status === "error"
-                      ? state.error || "Unknown error"
-                      : state.output || "(no output)"}
-                  </pre>
+                <div className="beck-scroll max-h-72 overflow-y-auto select-text">
+                  {state.status === "error" ? (
+                    <pre className="m-0 whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-zinc-200">
+                      {state.error || "Unknown error"}
+                    </pre>
+                  ) : (
+                    <ResultBody
+                      text={state.output}
+                      isAgy={
+                        state.target === "agy" ||
+                        state.target.startsWith("agy:")
+                      }
+                    />
+                  )}
                 </div>
 
                 <div className="mt-2 flex items-center justify-between gap-2 border-t border-[#18181b] pt-2 font-mono text-[11px] text-zinc-500">

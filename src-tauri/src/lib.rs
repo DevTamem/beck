@@ -1,4 +1,5 @@
 mod audio;
+mod mcp;
 mod router;
 mod win32;
 
@@ -6,6 +7,7 @@ use audio::RecordingHandle;
 use router::WhisperWorker;
 use serde::Serialize;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -18,6 +20,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +63,7 @@ struct BeckState {
     recorder: Mutex<Option<RecordingHandle>>,
     worker: Mutex<Option<WhisperWorker>>,
     active_agy_pid: Mutex<Option<u32>>,
+    config_dir: Mutex<Option<PathBuf>>,
     busy: AtomicBool,
     hovered: AtomicBool,
     cursor_ignored: AtomicBool,
@@ -75,6 +79,7 @@ impl Default for BeckState {
             recorder: Mutex::new(None),
             worker: Mutex::new(None),
             active_agy_pid: Mutex::new(None),
+            config_dir: Mutex::new(None),
             busy: AtomicBool::new(false),
             hovered: AtomicBool::new(false),
             cursor_ignored: AtomicBool::new(true),
@@ -229,7 +234,7 @@ fn position_pill(window: &WebviewWindow) {
     let work = monitor.work_area();
     let win_size = window.outer_size().unwrap_or(PhysicalSize::new(
         (520.0 * scale).round() as u32,
-        (320.0 * scale).round() as u32,
+        (420.0 * scale).round() as u32,
     ));
 
     let bottom_margin = (48.0 * scale).round() as i32;
@@ -411,7 +416,8 @@ fn toggle_recording_internal(app: AppHandle) {
 
             let route_result = {
                 let state = app.state::<BeckState>();
-                router::route_transcript(&transcript, &state.active_agy_pid)
+                let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
+                router::route_transcript(&transcript, &state.active_agy_pid, cfg_dir.as_deref())
             };
 
             if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
@@ -586,14 +592,36 @@ pub fn run() {
                 let _ = window.set_ignore_cursor_events(true);
             }
 
+            if let Ok(cfg_dir) = app.path().app_config_dir() {
+                let desktop = app.path().desktop_dir().ok();
+                let documents = app.path().document_dir().ok();
+                if let Err(err) = mcp::ensure_default_mcp_profiles(
+                    &cfg_dir,
+                    desktop.as_deref(),
+                    documents.as_deref(),
+                ) {
+                    eprintln!("Failed to initialize MCP profiles: {err}");
+                }
+                if let Ok(mut slot) = app.state::<BeckState>().config_dir.lock() {
+                    *slot = Some(cfg_dir);
+                }
+            }
+
             let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
             let toggle_item = MenuItemBuilder::with_id("toggle", "Toggle Beck").build(app)?;
+            let open_shortcuts_item =
+                MenuItemBuilder::with_id("open_shortcuts", "Open Shortcuts").build(app)?;
+            let open_config_folder_item =
+                MenuItemBuilder::with_id("open_config_folder", "Open Config Folder").build(app)?;
             let autostart_item = CheckMenuItemBuilder::with_id("autostart", "Launch at Startup")
                 .checked(autostart_enabled)
                 .build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
             let tray_menu = MenuBuilder::new(app)
                 .item(&toggle_item)
+                .separator()
+                .item(&open_shortcuts_item)
+                .item(&open_config_folder_item)
                 .item(&autostart_item)
                 .separator()
                 .item(&quit_item)
@@ -606,6 +634,44 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "toggle" => toggle_tray_action(app),
+                    "open_shortcuts" => {
+                        match router::shortcuts_file_path() {
+                            Ok(path) => {
+                                if let Err(err) = app
+                                    .opener()
+                                    .open_path(path.to_string_lossy().to_string(), None::<&str>)
+                                {
+                                    eprintln!("Failed to open shortcuts.json: {err}");
+                                }
+                            }
+                            Err(err) => eprintln!("Failed to locate shortcuts.json: {err}"),
+                        }
+                    }
+                    "open_config_folder" => {
+                        let cfg_dir = app
+                            .state::<BeckState>()
+                            .config_dir
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(dir) = cfg_dir {
+                            let desktop = app.path().desktop_dir().ok();
+                            let documents = app.path().document_dir().ok();
+                            if let Err(err) = mcp::ensure_default_mcp_profiles(
+                                &dir,
+                                desktop.as_deref(),
+                                documents.as_deref(),
+                            ) {
+                                eprintln!("Failed to prepare MCP profiles: {err}");
+                            }
+                            if let Err(err) = app
+                                .opener()
+                                .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+                            {
+                                eprintln!("Failed to open config folder: {err}");
+                            }
+                        }
+                    }
                     "autostart" => {
                         let manager = app.autolaunch();
                         let currently_enabled = manager.is_enabled().unwrap_or(false);

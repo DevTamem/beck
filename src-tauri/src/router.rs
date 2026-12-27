@@ -1,3 +1,4 @@
+use crate::mcp::{self, McpProfile};
 use crate::win32;
 use chrono::Local;
 use serde::Deserialize;
@@ -368,6 +369,10 @@ fn validate_shortcuts_config(cfg: &ShortcutsConfig) -> Result<(), String> {
     Ok(())
 }
 
+pub fn shortcuts_file_path() -> Result<PathBuf, String> {
+    resolve_project_file("shortcuts.json")
+}
+
 fn load_shortcuts() -> Result<ShortcutsConfig, String> {
     let lock = SHORTCUTS_CACHE.get_or_init(|| {
         Mutex::new(ShortcutsCache {
@@ -645,6 +650,114 @@ fn builtin_detail(action: &LocalAction<'_>) -> &'static str {
     }
 }
 
+const WEB_DOMAIN_SUFFIXES: &[&str] = &[
+    ".com", ".org", ".net", ".io", ".dev", ".ai", ".edu", ".gov",
+];
+
+const WEB_PHRASES: &[&str] = &[
+    "summarize",
+    "fetch",
+    "read this page",
+    "read the page",
+    "check website",
+    "check the site",
+    "open and read",
+    "scrape",
+];
+
+const FILE_PHRASES: &[&str] = &[
+    "file",
+    "files",
+    "folder",
+    "folders",
+    "directory",
+    "desktop",
+    "documents",
+    "list my",
+    "read my",
+    "find my",
+    "search my",
+    "notes",
+    "note",
+];
+
+const FILE_EXTENSIONS: &[&str] = &[".txt", ".md", ".pdf", ".json", ".csv"];
+
+fn has_word_boundary_phrase(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn has_domain_suffix(raw_lower: &str, suffix: &str) -> bool {
+    let bytes = raw_lower.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = raw_lower[start..].find(suffix) {
+        let abs = start + pos;
+        let end = abs + suffix.len();
+        let left_ok = abs > 0 && bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn has_file_extension(raw_lower: &str, ext: &str) -> bool {
+    let bytes = raw_lower.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = raw_lower[start..].find(ext) {
+        let abs = start + pos;
+        let end = abs + ext.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+pub fn classify_mcp_profile(raw_transcript: &str, normalized: &str) -> McpProfile {
+    let raw_lower = raw_transcript.to_ascii_lowercase();
+
+    let is_web = raw_lower.contains("http://")
+        || raw_lower.contains("https://")
+        || raw_lower.contains("www.")
+        || WEB_DOMAIN_SUFFIXES
+            .iter()
+            .any(|s| has_domain_suffix(&raw_lower, s))
+        || WEB_PHRASES
+            .iter()
+            .any(|p| has_word_boundary_phrase(normalized, p));
+
+    let is_files = FILE_PHRASES
+        .iter()
+        .any(|p| has_word_boundary_phrase(normalized, p))
+        || FILE_EXTENSIONS
+            .iter()
+            .any(|ext| has_file_extension(&raw_lower, ext));
+
+    match (is_web, is_files) {
+        (true, true) => McpProfile::BlockedCombo,
+        (true, false) => McpProfile::Web,
+        (false, true) => McpProfile::Files,
+        (false, false) => McpProfile::None,
+    }
+}
+
 pub fn predict_target(transcript: &str) -> (&'static str, &'static str) {
     let (normalized, _) = normalize_transcript(transcript);
     if normalized.is_empty() {
@@ -669,7 +782,12 @@ pub fn predict_target(transcript: &str) -> (&'static str, &'static str) {
             return ("local", "blocked");
         }
     }
-    ("agy", "cli")
+    match classify_mcp_profile(transcript, &normalized) {
+        McpProfile::BlockedCombo => ("local", "blocked"),
+        McpProfile::Web => ("agy", "web"),
+        McpProfile::Files => ("agy", "files"),
+        McpProfile::None => ("agy", ""),
+    }
 }
 
 fn is_process_running(exe_name: &str) -> bool {
@@ -689,6 +807,7 @@ fn is_process_running(exe_name: &str) -> bool {
 pub fn route_transcript(
     transcript: &str,
     active_agy_pid: &Mutex<Option<u32>>,
+    mcp_workspace_dir: Option<&Path>,
 ) -> Result<RouteOutcome, String> {
     let started = Instant::now();
     let (normalized, was_deduped) = normalize_transcript(transcript);
@@ -817,16 +936,35 @@ pub fn route_transcript(
         }
     }
 
+    let profile = classify_mcp_profile(transcript, &normalized);
+    if profile == McpProfile::BlockedCombo {
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail: "blocked".to_string(),
+            output: "For security, Beck can't combine web fetching and local files in one command. Run them separately.".to_string(),
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
     let prompt = if was_deduped {
         normalized.as_str()
     } else {
         transcript
     };
 
-    let child = new_command("agy")
+    let mut agy_cmd = new_command("agy");
+    agy_cmd
         .args(["-p", prompt, "--mode", "auto"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if let Some(config_dir) = mcp_workspace_dir {
+        if let Some(workspace_dir) = mcp::prepare_profile_workspace(config_dir, profile) {
+            agy_cmd.current_dir(workspace_dir);
+        }
+    }
+
+    let child = agy_cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn agy: {e}"))?;
 
@@ -861,9 +999,15 @@ pub fn route_transcript(
         "(agy returned empty output)".to_string()
     };
 
+    let profile_detail = match profile {
+        McpProfile::Web => "web",
+        McpProfile::Files => "files",
+        McpProfile::None | McpProfile::BlockedCombo => "",
+    };
+
     Ok(RouteOutcome {
         target: "agy".to_string(),
-        detail: "cli".to_string(),
+        detail: profile_detail.to_string(),
         output: result_text,
         elapsed_ms,
     })
