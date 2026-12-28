@@ -1,3 +1,4 @@
+use crate::macros;
 use crate::mcp::{self, McpProfile};
 use crate::win32;
 use chrono::Local;
@@ -828,6 +829,13 @@ pub fn predict_target(transcript: &str, config_dir: Option<&Path>) -> (&'static 
             return ("local", "blocked");
         }
     }
+    if macros::is_list_macros_command(&normalized) {
+        return ("local", "info");
+    }
+    let macro_cfg = macros::load_macros(config_dir);
+    if macros::match_macro(&normalized, &macro_cfg).is_some() {
+        return ("local", "macro");
+    }
     match classify_mcp_profile(transcript, &normalized) {
         McpProfile::BlockedCombo => ("local", "blocked"),
         McpProfile::Web => ("agy", "web"),
@@ -980,6 +988,28 @@ pub fn route_transcript(
                 elapsed_ms: started.elapsed().as_millis(),
             });
         }
+    }
+
+    if macros::is_list_macros_command(&normalized) {
+        let macro_cfg = macros::load_macros(mcp_workspace_dir);
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail: "info".to_string(),
+            output: macros::format_macros_list(&macro_cfg),
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    let macro_cfg = macros::load_macros(mcp_workspace_dir);
+    if let Some(macro_def) = macros::match_macro(&normalized, &macro_cfg) {
+        let report = macros::execute_macro(macro_def);
+        let detail = if report.failed() > 0 { "info" } else { "macro" };
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail: detail.to_string(),
+            output: report.format_summary(&macro_def.name),
+            elapsed_ms: started.elapsed().as_millis(),
+        });
     }
 
     let profile = classify_mcp_profile(transcript, &normalized);

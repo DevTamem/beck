@@ -1,4 +1,5 @@
 mod audio;
+mod macros;
 mod mcp;
 mod router;
 mod tts;
@@ -977,6 +978,9 @@ pub fn run() {
             if let Ok(cfg_dir) = app.path().app_config_dir() {
                 if let Err(err) = router::ensure_default_shortcuts(&cfg_dir) {
                     eprintln!("Failed to initialize shortcuts.json: {err}");
+                }
+                if let Err(err) = macros::ensure_default_macros(&cfg_dir) {
+                    eprintln!("[macros] Failed to initialize macros.json: {err}");
                 }
                 let desktop = app.path().desktop_dir().ok();
                 let documents = app.path().document_dir().ok();

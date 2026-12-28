@@ -4,6 +4,8 @@ mod imp {
     use std::iter::once;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, ERROR_NOT_SUPPORTED, HANDLE, HWND,
@@ -24,7 +26,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+        VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -79,6 +81,45 @@ mod imp {
 
     pub fn media_prev_track() -> Result<(), String> {
         send_vk(VK_MEDIA_PREV_TRACK, 1)
+    }
+
+    pub fn media_stop() -> Result<(), String> {
+        send_vk(VK_MEDIA_STOP, 1)
+    }
+
+    pub fn is_media_playing() -> Option<bool> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SMTC_QUERY_SCRIPT: &str = concat!(
+            "Add-Type -AssemblyName System.Runtime.WindowsRuntime;",
+            "$g=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];",
+            "function A($t,$r){$nt=$g.MakeGenericMethod($r).Invoke($null,@($t));$nt.Wait(2000)|Out-Null;$nt.Result}",
+            "[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]|Out-Null;",
+            "$m=A ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]);",
+            "$playing=$false;",
+            "$cur=$m.GetCurrentSession();",
+            "if($cur -and $cur.GetPlaybackInfo().PlaybackStatus -eq 'Playing'){$playing=$true}",
+            "foreach($s in $m.GetSessions()){if($s.SourceAppUserModelId -match 'spotify' -and $s.GetPlaybackInfo().PlaybackStatus -eq 'Playing'){$playing=$true}}",
+            "if($playing){Write-Output 'PLAYING'}else{Write-Output 'NOT_PLAYING'}"
+        );
+
+        let output = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SMTC_QUERY_SCRIPT])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        match stdout.trim() {
+            "PLAYING" => Some(true),
+            "NOT_PLAYING" => Some(false),
+            _ => None,
+        }
     }
 
     pub fn volume_mute() -> Result<(), String> {
@@ -254,6 +295,12 @@ mod imp {
     }
     pub fn media_prev_track() -> Result<(), String> {
         Err("Media controls require Windows".to_string())
+    }
+    pub fn media_stop() -> Result<(), String> {
+        Err("Media controls require Windows".to_string())
+    }
+    pub fn is_media_playing() -> Option<bool> {
+        None
     }
     pub fn volume_mute() -> Result<(), String> {
         Err("Volume controls require Windows".to_string())
