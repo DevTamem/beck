@@ -15,7 +15,7 @@ use wakeword::{WakeWordConfig, WakeWordManager};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -67,6 +67,54 @@ impl Default for UiState {
     }
 }
 
+const TRAY_ICON_ID: &str = "beck-tray";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TrayIconKind {
+    Idle = 0,
+    Listening = 1,
+    Thinking = 2,
+}
+
+impl TrayIconKind {
+    fn from_status(status: &str) -> Self {
+        match status {
+            "listening" => Self::Listening,
+            "transcribing" | "thinking" | "running" => Self::Thinking,
+            _ => Self::Idle,
+        }
+    }
+
+    fn image(self) -> tauri::image::Image<'static> {
+        match self {
+            Self::Idle => tauri::include_image!("icons/tray/tray-idle.png"),
+            Self::Listening => tauri::include_image!("icons/tray/tray-listening.png"),
+            Self::Thinking => tauri::include_image!("icons/tray/tray-thinking.png"),
+        }
+    }
+}
+
+fn sync_tray_icon(app: &AppHandle, status: &str) {
+    let target = TrayIconKind::from_status(status);
+    let state = app.state::<BeckState>();
+    let prev = state.tray_icon_kind.swap(target as u8, Ordering::SeqCst);
+    if prev == target as u8 {
+        return;
+    }
+
+    let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
+        state.tray_icon_kind.store(prev, Ordering::SeqCst);
+        eprintln!("Failed to swap tray icon: tray handle '{TRAY_ICON_ID}' not available");
+        return;
+    };
+
+    if let Err(err) = tray.set_icon(Some(target.image())) {
+        state.tray_icon_kind.store(prev, Ordering::SeqCst);
+        eprintln!("Failed to set tray icon to {target:?}: {err}");
+    }
+}
+
 struct BeckState {
     ui: Mutex<UiState>,
     recorder: Mutex<Option<(u64, RecordingHandle)>>,
@@ -81,6 +129,7 @@ struct BeckState {
     hovered: AtomicBool,
     cursor_ignored: AtomicBool,
     escape_registered: AtomicBool,
+    tray_icon_kind: AtomicU8,
     dismiss_gen: AtomicU64,
     run_gen: AtomicU64,
 }
@@ -101,6 +150,7 @@ impl Default for BeckState {
             hovered: AtomicBool::new(false),
             cursor_ignored: AtomicBool::new(true),
             escape_registered: AtomicBool::new(false),
+            tray_icon_kind: AtomicU8::new(TrayIconKind::Idle as u8),
             dismiss_gen: AtomicU64::new(0),
             run_gen: AtomicU64::new(0),
         }
@@ -239,6 +289,8 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
         if let Err(emit_err) = app_for_emit.emit("beck:state", &payload) {
             eprintln!("Failed to emit beck:state event: {emit_err}");
         }
+
+        sync_tray_icon(&app_for_emit, &payload.status);
 
         if is_idle && !state.cursor_ignored.swap(true, Ordering::SeqCst) {
             if let Some(window) = app_for_emit.get_webview_window("main") {
@@ -990,7 +1042,8 @@ pub fn run() {
             let autostart_item_for_menu = autostart_item.clone();
             let wakeword_item_for_menu = wakeword_item.clone();
             let tts_item_for_menu = tts_item.clone();
-            let mut tray_builder = TrayIconBuilder::new()
+            let tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
+                .icon(TrayIconKind::Idle.image())
                 .tooltip("Beck")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
@@ -1120,9 +1173,6 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
             tray_builder.build(app)?;
 
             match handle.global_shortcut().register(alt_space) {
