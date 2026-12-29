@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -844,20 +843,6 @@ pub fn predict_target(transcript: &str, config_dir: Option<&Path>) -> (&'static 
     }
 }
 
-fn is_process_running(exe_name: &str) -> bool {
-    let Ok(mut sys) = System::new() else {
-        return false;
-    };
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing(),
-    );
-    sys.processes()
-        .values()
-        .any(|proc_| proc_.name().to_string_lossy().eq_ignore_ascii_case(exe_name))
-}
-
 pub fn route_transcript(
     transcript: &str,
     active_agy_pid: &Mutex<Option<u32>>,
@@ -958,7 +943,7 @@ pub fn route_transcript(
 
     if let Some(app) = strip_kill_prefix(&normalized) {
         if let Some(exe) = find_case_insensitive(&shortcuts.kill_allowlist, app) {
-            if !is_process_running(exe) {
+            if !win32::is_process_running(exe) {
                 return Ok(RouteOutcome {
                     target: "local".to_string(),
                     detail: "info".to_string(),
@@ -967,12 +952,7 @@ pub fn route_transcript(
                 });
             }
 
-            new_command("taskkill")
-                .args(["/IM", exe.as_str(), "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Failed to run taskkill for {exe}: {e}"))?;
+            win32::close_process(exe, true)?;
 
             return Ok(RouteOutcome {
                 target: "local".to_string(),

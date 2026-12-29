@@ -9,6 +9,19 @@ pub const MAX_DELAY_MS: u64 = 5000;
 
 const MACRO_PREFIXES: &[&str] = &["run ", "launch ", "start ", "activate ", "open ", "play "];
 
+const PROTECTED_PROCESSES: &[&str] = &[
+    "beck.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "winlogon.exe",
+    "wininit.exe",
+    "lsass.exe",
+    "smss.exe",
+    "services.exe",
+    "svchost.exe",
+];
+
 const DEFAULT_MACROS_JSON: &str = r#"{
   "macros": [
     {
@@ -20,6 +33,15 @@ const DEFAULT_MACROS_JSON: &str = r#"{
         { "type": "url", "url": "https://gemini.google.com" },
         { "type": "delay", "ms": 250 },
         { "type": "url", "url": "https://github.com" }
+      ]
+    },
+    {
+      "name": "Leaving Desk",
+      "triggers": ["leaving desk", "step away", "brb"],
+      "steps": [
+        { "type": "media_key", "key": "stop" },
+        { "type": "volume", "mute": true },
+        { "type": "system", "action": "lock" }
       ]
     }
   ]
@@ -41,6 +63,14 @@ pub struct MacroDef {
     pub steps: Vec<MacroStep>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemAction {
+    Lock,
+    Sleep,
+    DisplayOff,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum MacroStep {
@@ -50,6 +80,10 @@ pub enum MacroStep {
         args: Vec<String>,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        skip_if_running: bool,
+        #[serde(default)]
+        process: Option<String>,
     },
     Url {
         url: String,
@@ -71,6 +105,14 @@ pub enum MacroStep {
         key: String,
         #[serde(default)]
         only_if_paused: bool,
+    },
+    Kill {
+        process: String,
+        #[serde(default)]
+        force: bool,
+    },
+    System {
+        action: SystemAction,
     },
 }
 
@@ -375,13 +417,72 @@ fn find_on_path_with_exts(program: &str, exts: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn run_app_step(path: &str, args: &[String], cwd: Option<&str>) -> Result<(), String> {
+pub fn normalize_process_name(raw: &str) -> Option<String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let basename = trimmed
+        .rsplit(['\\', '/'])
+        .find(|seg| !seg.is_empty())?
+        .trim();
+    if basename.is_empty() {
+        return None;
+    }
+    let mut lower = basename.to_ascii_lowercase();
+    if !lower.ends_with(".exe") {
+        lower.push_str(".exe");
+    }
+    Some(lower)
+}
+
+pub fn resolve_app_process_name(path: &str, process_override: Option<&str>) -> Option<String> {
+    if let Some(override_name) = process_override {
+        let trimmed = override_name.trim();
+        if !trimmed.is_empty() {
+            return normalize_process_name(trimmed);
+        }
+    }
+    let expanded = expand_env_vars(path);
+    normalize_process_name(&expanded)
+}
+
+pub fn is_protected_process(raw: &str) -> bool {
+    let Some(normalized) = normalize_process_name(raw) else {
+        return false;
+    };
+    PROTECTED_PROCESSES.contains(&normalized.as_str())
+}
+
+fn run_app_step(
+    path: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    skip_if_running: bool,
+    process: Option<&str>,
+) -> Result<(), String> {
     if path.chars().any(|c| c.is_control()) {
         return Err("invalid app path".to_string());
     }
     let expanded = expand_env_vars(path).trim().to_string();
     if expanded.is_empty() || expanded.chars().any(|c| c.is_control()) {
         return Err("invalid app path".to_string());
+    }
+
+    if skip_if_running {
+        if let Some(proc_name) = resolve_app_process_name(&expanded, process) {
+            if win32::is_process_running(&proc_name) {
+                eprintln!(
+                    "[macros] Skipping app '{}' (process '{}' is already running)",
+                    short_label(&expanded),
+                    proc_name
+                );
+                return Ok(());
+            }
+        }
     }
 
     let expanded_cwd = match cwd {
@@ -505,6 +606,29 @@ fn run_media_key_step(key: &str, only_if_paused: bool) -> Result<(), String> {
     }
 }
 
+fn run_kill_step(process: &str, force: bool) -> Result<(), String> {
+    let Some(normalized) = normalize_process_name(process) else {
+        return Err("invalid process name".to_string());
+    };
+    if is_protected_process(&normalized) {
+        eprintln!("[macros] Warning: refused to kill protected process '{normalized}'");
+        return Err(format!("refused to kill protected process '{normalized}'"));
+    }
+    if !win32::is_process_running(&normalized) {
+        eprintln!("[macros] Skipping kill for '{normalized}' (not running)");
+        return Ok(());
+    }
+    win32::close_process(&normalized, force)
+}
+
+fn run_system_step(action: SystemAction) -> Result<(), String> {
+    match action {
+        SystemAction::Lock => win32::lock_workstation(),
+        SystemAction::Sleep => win32::sleep_computer(),
+        SystemAction::DisplayOff => win32::display_off(),
+    }
+}
+
 fn short_label(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -515,7 +639,19 @@ fn short_label(path: &str) -> String {
 
 fn execute_step(step: &MacroStep) -> Result<(), String> {
     match step {
-        MacroStep::App { path, args, cwd } => run_app_step(path, args, cwd.as_deref()),
+        MacroStep::App {
+            path,
+            args,
+            cwd,
+            skip_if_running,
+            process,
+        } => run_app_step(
+            path,
+            args,
+            cwd.as_deref(),
+            *skip_if_running,
+            process.as_deref(),
+        ),
         MacroStep::Url { url } => {
             let valid = validate_http_url(url)?;
             win32::open_url_or_uri(valid)
@@ -533,6 +669,8 @@ fn execute_step(step: &MacroStep) -> Result<(), String> {
             key,
             only_if_paused,
         } => run_media_key_step(key, *only_if_paused),
+        MacroStep::Kill { process, force } => run_kill_step(process, *force),
+        MacroStep::System { action } => run_system_step(*action),
     }
 }
 
@@ -704,5 +842,170 @@ mod tests {
         assert_eq!(clamp_delay_ms(250), 250);
         assert_eq!(clamp_delay_ms(5000), 5000);
         assert_eq!(clamp_delay_ms(999_999), MAX_DELAY_MS);
+    }
+
+    #[test]
+    fn app_step_deserializes_backward_compatibly_and_with_new_fields() {
+        let legacy: MacroStep = serde_json::from_str(
+            r#"{ "type": "app", "path": "C:\\Apps\\Code.exe", "args": ["--new-window"] }"#,
+        )
+        .expect("legacy app step should deserialize");
+        match legacy {
+            MacroStep::App {
+                path,
+                args,
+                cwd,
+                skip_if_running,
+                process,
+            } => {
+                assert_eq!(path, "C:\\Apps\\Code.exe");
+                assert_eq!(args, vec!["--new-window"]);
+                assert_eq!(cwd, None);
+                assert!(!skip_if_running);
+                assert_eq!(process, None);
+            }
+            other => panic!("expected App step, got {other:?}"),
+        }
+
+        let upgraded: MacroStep = serde_json::from_str(
+            r#"{ "type": "app", "path": "C:\\Tools\\code.cmd", "skip_if_running": true, "process": "Code.exe" }"#,
+        )
+        .expect("upgraded app step should deserialize");
+        match upgraded {
+            MacroStep::App {
+                skip_if_running,
+                process,
+                ..
+            } => {
+                assert!(skip_if_running);
+                assert_eq!(process.as_deref(), Some("Code.exe"));
+            }
+            other => panic!("expected App step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn kill_and_system_steps_deserialize_and_reject_unknown_system_actions() {
+        let graceful: MacroStep =
+            serde_json::from_str(r#"{ "type": "kill", "process": "Spotify.exe" }"#)
+                .expect("graceful kill should deserialize");
+        match graceful {
+            MacroStep::Kill { process, force } => {
+                assert_eq!(process, "Spotify.exe");
+                assert!(!force);
+            }
+            other => panic!("expected Kill step, got {other:?}"),
+        }
+
+        let forced: MacroStep =
+            serde_json::from_str(r#"{ "type": "kill", "process": "Discord", "force": true }"#)
+                .expect("forced kill should deserialize");
+        match forced {
+            MacroStep::Kill { process, force } => {
+                assert_eq!(process, "Discord");
+                assert!(force);
+            }
+            other => panic!("expected Kill step, got {other:?}"),
+        }
+
+        for (raw, expected) in [
+            ("lock", SystemAction::Lock),
+            ("sleep", SystemAction::Sleep),
+            ("display_off", SystemAction::DisplayOff),
+        ] {
+            let json = format!(r#"{{ "type": "system", "action": "{raw}" }}"#);
+            let step: MacroStep = serde_json::from_str(&json).expect("valid system action");
+            match step {
+                MacroStep::System { action } => assert_eq!(action, expected),
+                other => panic!("expected System step, got {other:?}"),
+            }
+        }
+
+        for disallowed in ["shutdown", "restart", "hibernate", "reboot"] {
+            let json = format!(r#"{{ "type": "system", "action": "{disallowed}" }}"#);
+            assert!(
+                serde_json::from_str::<MacroStep>(&json).is_err(),
+                "disallowed system action '{disallowed}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn process_name_normalization_and_resolution() {
+        assert_eq!(normalize_process_name("Code.exe"), Some("code.exe".to_string()));
+        assert_eq!(normalize_process_name("Code"), Some("code.exe".to_string()));
+        assert_eq!(normalize_process_name("  SPOTIFY.EXE "), Some("spotify.exe".to_string()));
+        assert_eq!(
+            normalize_process_name(r"C:\Program Files\App\MyApp.EXE"),
+            Some("myapp.exe".to_string())
+        );
+        assert_eq!(normalize_process_name(""), None);
+        assert_eq!(normalize_process_name("bad\nname.exe"), None);
+
+        assert_eq!(
+            resolve_app_process_name(r"C:\Tools\code.cmd", Some("Code.exe")),
+            Some("code.exe".to_string())
+        );
+        assert_eq!(
+            resolve_app_process_name(r"C:\Tools\code.cmd", Some("Code")),
+            Some("code.exe".to_string())
+        );
+        assert_eq!(
+            resolve_app_process_name(r"C:\Program Files\VS Code\Code.exe", None),
+            Some("code.exe".to_string())
+        );
+        assert_eq!(
+            resolve_app_process_name(r"C:\Program Files\VS Code\Code.exe", Some("   ")),
+            Some("code.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn protected_process_blocklist_and_kill_guard() {
+        for blocked in [
+            "beck",
+            "BECK.EXE",
+            "explorer.exe",
+            "Explorer",
+            "dwm.exe",
+            "csrss",
+            "winlogon.exe",
+            "wininit",
+            "lsass.exe",
+            "smss",
+            "services.exe",
+            "SvChOsT",
+            "SVCHOST.EXE",
+        ] {
+            assert!(
+                is_protected_process(blocked),
+                "expected '{blocked}' to be protected"
+            );
+            assert!(
+                run_kill_step(blocked, false).is_err(),
+                "run_kill_step must refuse protected process '{blocked}'"
+            );
+        }
+
+        for allowed in ["spotify.exe", "Code.exe", "Discord", "notepad.exe"] {
+            assert!(
+                !is_protected_process(allowed),
+                "expected '{allowed}' not to be protected"
+            );
+        }
+
+        // Missing target is idempotent (counts as succeeded/skipped without spawning taskkill).
+        assert!(run_kill_step("beck_nonexistent_test_proc_99999.exe", false).is_ok());
+    }
+
+    #[test]
+    fn starter_template_includes_leaving_desk_macro() {
+        let cfg = sample_config();
+        let m = match_macro("leaving desk", &cfg).expect("starter template should have Leaving Desk");
+        assert_eq!(m.name, "Leaving Desk");
+        assert!(m
+            .steps
+            .iter()
+            .any(|s| matches!(s, MacroStep::System { action: SystemAction::Lock })));
     }
 }
