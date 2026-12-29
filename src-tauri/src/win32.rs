@@ -6,7 +6,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-    use windows::core::{w, PCWSTR};
+    use windows::core::{w, Interface, BSTR, PCWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, ERROR_NOT_SUPPORTED, HANDLE, HWND,
         LPARAM, LUID, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
@@ -18,20 +18,26 @@ mod imp {
         SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider, CLSCTX_ALL,
+        CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Power::{IsPwrSuspendAllowed, SetSuspendState};
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
         VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
     };
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::Shell::{
+        IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
+        SID_STopLevelBrowser, ShellExecuteW, ShellWindows, SVGIO_BACKGROUND, SWC_DESKTOP,
+        SWFO_NEEDDISPATCH,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW, GWL_EXSTYLE, HWND_BROADCAST,
-        SC_MONITORPOWER, SW_SHOWNORMAL, WM_SYSCOMMAND, WS_EX_NOACTIVATE,
+        SC_MONITORPOWER, SW_HIDE, SW_SHOWNORMAL, WM_SYSCOMMAND, WS_EX_NOACTIVATE,
     };
 
     fn send_vk(vk: VIRTUAL_KEY, count: usize) -> Result<(), String> {
@@ -169,20 +175,101 @@ mod imp {
         }
     }
 
-    pub fn open_url_or_uri(target: &str) -> Result<(), String> {
-        if target.chars().any(|c| c.is_control()) {
-            return Err("Refused to open URL containing control characters".to_string());
-        }
+    fn shell_execute_via_explorer(
+        file: &str,
+        args: Option<&str>,
+        cwd: Option<&str>,
+        show_hidden: bool,
+    ) -> Result<(), String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return Err(format!("COM initialization failed: {hr}"));
+            }
 
-        let wide: Vec<u16> = OsStr::new(target).encode_wide().chain(once(0)).collect();
+            let result = (|| -> Result<(), String> {
+                let shell_windows: IShellWindows =
+                    CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)
+                        .map_err(|e| format!("CoCreateInstance(ShellWindows) failed: {e}"))?;
+                let mut hwnd = 0i32;
+                let empty = VARIANT::default();
+                let desktop_disp = shell_windows
+                    .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
+                    .map_err(|e| format!("IShellWindows::FindWindowSW(SWC_DESKTOP) failed: {e}"))?;
+                let service_provider: IServiceProvider = desktop_disp
+                    .cast()
+                    .map_err(|e| format!("cast to IServiceProvider failed: {e}"))?;
+                let browser: IShellBrowser = service_provider
+                    .QueryService(&SID_STopLevelBrowser)
+                    .map_err(|e| format!("QueryService(SID_STopLevelBrowser) failed: {e}"))?;
+                let view: IShellView = browser
+                    .QueryActiveShellView()
+                    .map_err(|e| format!("QueryActiveShellView failed: {e}"))?;
+                let folder_disp: IDispatch = view
+                    .GetItemObject(SVGIO_BACKGROUND)
+                    .map_err(|e| format!("GetItemObject(SVGIO_BACKGROUND) failed: {e}"))?;
+                let folder_view: IShellFolderViewDual = folder_disp
+                    .cast()
+                    .map_err(|e| format!("cast to IShellFolderViewDual failed: {e}"))?;
+                let app_disp: IDispatch = folder_view
+                    .Application()
+                    .map_err(|e| format!("IShellFolderViewDual::Application failed: {e}"))?;
+                let shell_dispatch: IShellDispatch2 = app_disp
+                    .cast()
+                    .map_err(|e| format!("cast to IShellDispatch2 failed: {e}"))?;
+
+                let file_bstr = BSTR::from(file);
+                let v_args = VARIANT::from(BSTR::from(args.unwrap_or("")));
+                let v_dir = VARIANT::from(BSTR::from(cwd.unwrap_or("")));
+                let v_op = VARIANT::from(BSTR::from("open"));
+                let show_cmd = if show_hidden { SW_HIDE.0 } else { SW_SHOWNORMAL.0 };
+                let v_show = VARIANT::from(show_cmd);
+
+                shell_dispatch
+                    .ShellExecute(&file_bstr, &v_args, &v_dir, &v_op, &v_show)
+                    .map_err(|e| format!("IShellDispatch2::ShellExecute failed: {e}"))?;
+                Ok(())
+            })();
+
+            if should_uninit {
+                CoUninitialize();
+            }
+
+            result
+        }
+    }
+
+    fn shell_execute_direct(
+        file: &str,
+        args: Option<&str>,
+        cwd: Option<&str>,
+        show_hidden: bool,
+    ) -> Result<(), String> {
+        let wide_file: Vec<u16> = OsStr::new(file).encode_wide().chain(once(0)).collect();
+        let wide_args: Option<Vec<u16>> =
+            args.map(|a| OsStr::new(a).encode_wide().chain(once(0)).collect());
+        let wide_cwd: Option<Vec<u16>> =
+            cwd.map(|d| OsStr::new(d).encode_wide().chain(once(0)).collect());
+
+        let args_ptr = wide_args
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let cwd_ptr = wide_cwd
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null());
+        let show = if show_hidden { SW_HIDE } else { SW_SHOWNORMAL };
+
         let ret = unsafe {
             ShellExecuteW(
                 None,
                 w!("open"),
-                PCWSTR(wide.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
+                PCWSTR(wide_file.as_ptr()),
+                args_ptr,
+                cwd_ptr,
+                show,
             )
         };
 
@@ -193,6 +280,37 @@ mod imp {
             ));
         }
         Ok(())
+    }
+
+    pub fn launch_via_explorer(
+        file: &str,
+        args: Option<&str>,
+        cwd: Option<&str>,
+        show_hidden: bool,
+    ) -> Result<(), String> {
+        if file.chars().any(|c| c.is_control())
+            || args.is_some_and(|a| a.chars().any(|c| c.is_control()))
+            || cwd.is_some_and(|d| d.chars().any(|c| c.is_control()))
+        {
+            return Err("Refused to launch target containing control characters".to_string());
+        }
+
+        match shell_execute_via_explorer(file, args, cwd, show_hidden) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                eprintln!(
+                    "[win32] Explorer shell delegation failed ({err}); falling back to ShellExecuteW"
+                );
+                shell_execute_direct(file, args, cwd, show_hidden)
+            }
+        }
+    }
+
+    pub fn open_url_or_uri(target: &str) -> Result<(), String> {
+        if target.chars().any(|c| c.is_control()) {
+            return Err("Refused to open URL containing control characters".to_string());
+        }
+        launch_via_explorer(target, None, None, false)
     }
 
     fn enable_shutdown_privilege() -> Result<(), String> {
@@ -313,6 +431,14 @@ mod imp {
     }
     pub fn set_master_volume(_percent: u8) -> Result<(), String> {
         Err("Volume controls require Windows".to_string())
+    }
+    pub fn launch_via_explorer(
+        _file: &str,
+        _args: Option<&str>,
+        _cwd: Option<&str>,
+        _show_hidden: bool,
+    ) -> Result<(), String> {
+        Err("Explorer shell launching requires Windows".to_string())
     }
     pub fn open_url_or_uri(_target: &str) -> Result<(), String> {
         Err("ShellExecuteW requires Windows".to_string())

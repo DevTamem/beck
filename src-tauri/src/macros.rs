@@ -1,17 +1,9 @@
 use crate::win32;
 use serde::Deserialize;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const MAX_DELAY_MS: u64 = 5000;
 
@@ -304,27 +296,79 @@ pub fn clamp_delay_ms(ms: u64) -> u64 {
     ms.min(MAX_DELAY_MS)
 }
 
-fn new_detached_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn join_windows_args(args: &[String]) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let joined = args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(joined)
 }
 
 #[cfg(windows)]
-fn find_cmd_shim_on_path(program: &str) -> Option<PathBuf> {
+fn build_cmd_shim_args(shim: &Path, args: &[String]) -> String {
+    let mut inner = quote_windows_arg(&shim.to_string_lossy());
+    if let Some(rest) = join_windows_args(args) {
+        inner.push(' ');
+        inner.push_str(&rest);
+    }
+    // cmd.exe /C strips the first and last quotes when more than one quote pair exists.
+    format!("/C \"{inner}\"")
+}
+
+#[cfg(windows)]
+fn find_on_path_with_exts(program: &str, exts: &[&str]) -> Option<PathBuf> {
     if program.contains('\\') || program.contains('/') {
         return None;
     }
     let path_var = std::env::var_os("PATH")?;
+    let has_ext = Path::new(program).extension().is_some();
     for dir in std::env::split_paths(&path_var) {
-        for ext in ["cmd", "bat"] {
-            let candidate = dir.join(format!("{program}.{ext}"));
+        if has_ext {
+            let candidate = dir.join(program);
             if candidate.is_file() {
                 return Some(candidate);
+            }
+        } else {
+            for ext in exts {
+                let candidate = dir.join(format!("{program}.{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -332,6 +376,9 @@ fn find_cmd_shim_on_path(program: &str) -> Option<PathBuf> {
 }
 
 fn run_app_step(path: &str, args: &[String], cwd: Option<&str>) -> Result<(), String> {
+    if path.chars().any(|c| c.is_control()) {
+        return Err("invalid app path".to_string());
+    }
     let expanded = expand_env_vars(path).trim().to_string();
     if expanded.is_empty() || expanded.chars().any(|c| c.is_control()) {
         return Err("invalid app path".to_string());
@@ -339,6 +386,9 @@ fn run_app_step(path: &str, args: &[String], cwd: Option<&str>) -> Result<(), St
 
     let expanded_cwd = match cwd {
         Some(raw) => {
+            if raw.chars().any(|c| c.is_control()) {
+                return Err("invalid cwd".to_string());
+            }
             let resolved = expand_env_vars(raw).trim().to_string();
             if resolved.is_empty() || resolved.chars().any(|c| c.is_control()) {
                 return Err("invalid cwd".to_string());
@@ -349,60 +399,74 @@ fn run_app_step(path: &str, args: &[String], cwd: Option<&str>) -> Result<(), St
     };
 
     let lower = expanded.to_ascii_lowercase();
+    let has_sep = expanded.contains('\\') || expanded.contains('/');
 
-    // .lnk shortcuts are opened via ShellExecuteW.
+    // .lnk shortcuts are delegated directly to desktop Explorer.
     if lower.ends_with(".lnk") {
         if !Path::new(&expanded).is_file() {
             return Err(format!("shortcut not found: {}", short_label(&expanded)));
         }
-        return win32::open_url_or_uri(&expanded);
+        return win32::launch_via_explorer(&expanded, None, expanded_cwd.as_deref(), false);
     }
 
-    // Explicit .cmd / .bat shims run via cmd.exe /C with CREATE_NO_WINDOW.
+    // Explicit .cmd / .bat shims run via cmd.exe /C hidden under Explorer (no console flash, detached).
     #[cfg(windows)]
     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        if !Path::new(&expanded).is_file() {
+        let shim_path = PathBuf::from(&expanded);
+        if !shim_path.is_file() {
             return Err(format!("script not found: {}", short_label(&expanded)));
         }
-        let mut cmd = new_detached_command("cmd");
-        cmd.arg("/C").arg(&expanded).args(args);
-        if let Some(dir) = &expanded_cwd {
-            cmd.current_dir(dir);
-        }
-        cmd.spawn()
-            .map_err(|e| format!("failed to launch {}: {e}", short_label(&expanded)))?;
-        return Ok(());
+        let cmd_args = build_cmd_shim_args(&shim_path, args);
+        return win32::launch_via_explorer("cmd.exe", Some(&cmd_args), expanded_cwd.as_deref(), true);
     }
 
-    let mut cmd = new_detached_command(&expanded);
-    cmd.args(args);
-    if let Some(dir) = &expanded_cwd {
-        cmd.current_dir(dir);
+    if has_sep {
+        if !Path::new(&expanded).is_file() {
+            return Err(format!("not found: {}", short_label(&expanded)));
+        }
+        let joined = join_windows_args(args);
+        return win32::launch_via_explorer(
+            &expanded,
+            joined.as_deref(),
+            expanded_cwd.as_deref(),
+            false,
+        );
     }
 
-    match cmd.spawn() {
-        Ok(_) => Ok(()),
-        #[cfg(windows)]
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(shim) = find_cmd_shim_on_path(&expanded) {
-                let mut shim_cmd = new_detached_command("cmd");
-                shim_cmd.arg("/C").arg(&shim).args(args);
-                if let Some(dir) = &expanded_cwd {
-                    shim_cmd.current_dir(dir);
-                }
-                shim_cmd
-                    .spawn()
-                    .map_err(|e| format!("failed to launch {}: {e}", short_label(&expanded)))?;
-                Ok(())
-            } else {
-                Err(format!("not found: {}", short_label(&expanded)))
-            }
+    #[cfg(windows)]
+    {
+        if let Some(exe) = find_on_path_with_exts(&expanded, &["exe", "com"]) {
+            let joined = join_windows_args(args);
+            return win32::launch_via_explorer(
+                &exe.to_string_lossy(),
+                joined.as_deref(),
+                expanded_cwd.as_deref(),
+                false,
+            );
         }
-        Err(err) => Err(format!("failed to launch {}: {err}", short_label(&expanded))),
+        if let Some(shim) = find_on_path_with_exts(&expanded, &["cmd", "bat"]) {
+            let cmd_args = build_cmd_shim_args(&shim, args);
+            return win32::launch_via_explorer(
+                "cmd.exe",
+                Some(&cmd_args),
+                expanded_cwd.as_deref(),
+                true,
+            );
+        }
+        Err(format!("not found: {}", short_label(&expanded)))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (args, expanded_cwd);
+        Err("App launching requires Windows".to_string())
     }
 }
 
 fn run_folder_step(path: &str) -> Result<(), String> {
+    if path.chars().any(|c| c.is_control()) {
+        return Err("invalid folder path".to_string());
+    }
     let expanded = expand_env_vars(path).trim().to_string();
     if expanded.is_empty() || expanded.chars().any(|c| c.is_control()) {
         return Err("invalid folder path".to_string());
@@ -410,18 +474,7 @@ fn run_folder_step(path: &str) -> Result<(), String> {
     if !Path::new(&expanded).is_dir() {
         return Err(format!("folder not found: {}", short_label(&expanded)));
     }
-    #[cfg(windows)]
-    {
-        new_detached_command("explorer.exe")
-            .arg(&expanded)
-            .spawn()
-            .map_err(|e| format!("failed to open folder: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        Err("Folder opening requires Windows".to_string())
-    }
+    win32::launch_via_explorer(&expanded, None, None, false)
 }
 
 fn run_volume_step(level: Option<u8>, mute: Option<bool>) -> Result<(), String> {
@@ -634,6 +687,15 @@ mod tests {
         assert!(parse_media_key("play").is_err());
         assert!(parse_media_key("eject").is_err());
         assert!(parse_media_key("").is_err());
+    }
+
+    #[test]
+    fn windows_arg_quoting() {
+        assert_eq!(join_windows_args(&[]), None);
+        assert_eq!(
+            join_windows_args(&["--flag".to_string(), "C:\\My Projects\\app".to_string()]),
+            Some("--flag \"C:\\My Projects\\app\"".to_string())
+        );
     }
 
     #[test]
