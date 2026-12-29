@@ -26,7 +26,9 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewWindow,
     WindowEvent,
 };
-use tauri_plugin_autostart::{MacosLauncher, ManagerExt as AutostartExt};
+use tauri_plugin_autostart::MacosLauncher;
+#[cfg(not(debug_assertions))]
+use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
@@ -284,6 +286,7 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
             if let Some(window) = app_for_emit.get_webview_window("main") {
                 position_pill(&window);
                 let _ = window.set_ignore_cursor_events(false);
+                let _ = window.show();
             }
         }
 
@@ -296,6 +299,7 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
         if is_idle && !state.cursor_ignored.swap(true, Ordering::SeqCst) {
             if let Some(window) = app_for_emit.get_webview_window("main") {
                 let _ = window.set_ignore_cursor_events(true);
+                let _ = window.hide();
             }
         }
     }) {
@@ -1015,7 +1019,25 @@ pub fn run() {
                 }
             }
 
-            let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+            #[cfg(not(debug_assertions))]
+            let autostart_enabled = {
+                let manager = app.autolaunch();
+                let enabled = manager.is_enabled().unwrap_or(false);
+                if enabled {
+                    // Refresh the Registry path so any stale target\debug entry is replaced
+                    // with the current release executable.
+                    let _ = manager.disable();
+                    if let Err(err) = manager.enable() {
+                        eprintln!("[autostart] Failed to refresh startup entry: {err}");
+                    }
+                    manager.is_enabled().unwrap_or(enabled)
+                } else {
+                    false
+                }
+            };
+            #[cfg(debug_assertions)]
+            let autostart_enabled = false;
+
             let toggle_item = MenuItemBuilder::with_id("toggle", "Toggle Beck").build(app)?;
             let open_shortcuts_item =
                 MenuItemBuilder::with_id("open_shortcuts", "Open Shortcuts").build(app)?;
@@ -1027,9 +1049,18 @@ pub fn run() {
             let tts_item = CheckMenuItemBuilder::with_id("tts", "Voice Replies")
                 .checked(initial_tts_enabled)
                 .build(app)?;
+            #[cfg(not(debug_assertions))]
             let autostart_item = CheckMenuItemBuilder::with_id("autostart", "Launch at Startup")
                 .checked(autostart_enabled)
                 .build(app)?;
+            #[cfg(debug_assertions)]
+            let autostart_item = CheckMenuItemBuilder::with_id(
+                "autostart",
+                "Launch at Startup (Release Only)",
+            )
+            .checked(autostart_enabled)
+            .enabled(false)
+            .build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
             let tray_menu = MenuBuilder::new(app)
                 .item(&toggle_item)
@@ -1147,18 +1178,30 @@ pub fn run() {
                         }
                     }
                     "autostart" => {
-                        let manager = app.autolaunch();
-                        let currently_enabled = manager.is_enabled().unwrap_or(false);
-                        let res = if currently_enabled {
-                            manager.disable()
-                        } else {
-                            manager.enable()
-                        };
-                        if let Err(err) = res {
-                            eprintln!("Failed to toggle Launch at Startup: {err}");
+                        #[cfg(debug_assertions)]
+                        {
+                            eprintln!(
+                                "[autostart] Launch at Startup is only available in release builds"
+                            );
+                            let _ = autostart_item_for_menu.set_checked(false);
                         }
-                        let updated = manager.is_enabled().unwrap_or(currently_enabled);
-                        let _ = autostart_item_for_menu.set_checked(updated);
+                        #[cfg(not(debug_assertions))]
+                        {
+                            let manager = app.autolaunch();
+                            let currently_enabled = manager.is_enabled().unwrap_or(false);
+                            let res = if currently_enabled {
+                                manager.disable()
+                            } else {
+                                // Clear any stale debug/moved path before registering this release binary.
+                                let _ = manager.disable();
+                                manager.enable()
+                            };
+                            if let Err(err) = res {
+                                eprintln!("[autostart] Failed to toggle Launch at Startup: {err}");
+                            }
+                            let updated = manager.is_enabled().unwrap_or(currently_enabled);
+                            let _ = autostart_item_for_menu.set_checked(updated);
+                        }
                     }
                     "quit" => {
                         shutdown_worker(app);

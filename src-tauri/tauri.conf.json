@@ -23,7 +23,7 @@
         "focusable": false,
         "skipTaskbar": true,
         "shadow": false,
-        "visible": true,
+        "visible": false,
         "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=HardwareMediaKeyHandling"
       }
     ],
