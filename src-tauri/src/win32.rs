@@ -21,6 +21,10 @@ mod imp {
         CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider, CLSCTX_ALL,
         CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
     };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::Power::{IsPwrSuspendAllowed, SetSuspendState};
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -351,11 +355,96 @@ mod imp {
         }
     }
 
+    pub fn is_process_running(exe_name: &str) -> bool {
+        let trimmed = exe_name.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let target = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+            trimmed.to_ascii_lowercase()
+        } else {
+            format!("{}.exe", trimmed.to_ascii_lowercase())
+        };
+
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return false;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut found = false;
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    let nul_pos = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                    if name.eq_ignore_ascii_case(&target) {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+            found
+        }
+    }
+
+    pub fn close_process(exe_name: &str, force: bool) -> Result<(), String> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let trimmed = exe_name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().any(|c| c.is_control())
+            || trimmed.contains('\\')
+            || trimmed.contains('/')
+            || trimmed.starts_with('-')
+        {
+            return Err(format!("Invalid process name '{exe_name}'"));
+        }
+        let normalized = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.exe")
+        };
+        if normalized.eq_ignore_ascii_case("beck.exe") {
+            return Err("Refused to terminate beck.exe".to_string());
+        }
+
+        let mut cmd = Command::new("taskkill");
+        if force {
+            cmd.args(["/F", "/IM", &normalized]);
+        } else {
+            cmd.args(["/IM", &normalized]);
+        }
+        let status = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Failed to run taskkill for {normalized}: {e}"))?;
+
+        if !status.success() {
+            return Err(format!(
+                "taskkill failed for {normalized} (exit {:?})",
+                status.code()
+            ));
+        }
+        Ok(())
+    }
+
     pub fn lock_workstation() -> Result<(), String> {
         unsafe { LockWorkStation().map_err(|e| format!("LockWorkStation failed: {e}")) }
     }
 
-    fn trigger_modern_standby() -> Result<(), String> {
+    pub fn display_off() -> Result<(), String> {
         unsafe {
             PostMessageW(
                 Some(HWND_BROADCAST),
@@ -363,8 +452,12 @@ mod imp {
                 WPARAM(SC_MONITORPOWER as usize),
                 LPARAM(2),
             )
-            .map_err(|e| format!("Modern Standby trigger failed: {e}"))
+            .map_err(|e| format!("Display off broadcast failed: {e}"))
         }
+    }
+
+    fn trigger_modern_standby() -> Result<(), String> {
+        display_off().map_err(|e| format!("Modern Standby trigger failed: {e}"))
     }
 
     pub fn sleep_computer() -> Result<(), String> {
@@ -443,8 +536,17 @@ mod imp {
     pub fn open_url_or_uri(_target: &str) -> Result<(), String> {
         Err("ShellExecuteW requires Windows".to_string())
     }
+    pub fn is_process_running(_exe_name: &str) -> bool {
+        false
+    }
+    pub fn close_process(_exe_name: &str, _force: bool) -> Result<(), String> {
+        Err("Process termination requires Windows".to_string())
+    }
     pub fn lock_workstation() -> Result<(), String> {
         Err("LockWorkStation requires Windows".to_string())
+    }
+    pub fn display_off() -> Result<(), String> {
+        Err("Display off requires Windows".to_string())
     }
     pub fn sleep_computer() -> Result<(), String> {
         Err("SetSuspendState requires Windows".to_string())
