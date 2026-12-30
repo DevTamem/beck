@@ -1,6 +1,6 @@
 # Beck
 
-Beck is a lightweight, local Windows 11 voice launcher built with Tauri v2 (Rust + React + TypeScript). It transcribes speech locally with `faster-whisper`, executes zero-token native Windows commands instantly, falls back to the `agy` CLI with strictly isolated MCP profiles for web fetching or local file inspection, and optionally speaks responses aloud offline with `kokoro-onnx`.
+Beck is a lightweight, local Windows 11 voice launcher built with Tauri v2 (Rust + React + TypeScript). It transcribes speech locally with `faster-whisper`, executes zero-token native Windows commands (including a built-in countdown timer and multi-step workspace macros) instantly, falls back to the **Antigravity CLI (`agy`)** as its current AI backend with strictly isolated MCP profiles for web fetching or local file inspection, and optionally speaks responses aloud offline with `kokoro-onnx`.
 
 ## Architecture
 
@@ -15,10 +15,11 @@ Persistent local faster-whisper worker (uv + Python 3.12, base.en int8 CPU)
   │
   ▼
 Rust local router (src-tauri/src/router.rs)
-  ├── local:*        -> 0-token Win32 actions (apps, allowlisted kill, media, volume,
-  │                     time/date, Google search, lock/Modern Standby sleep)
-  ├── LOCAL:BLOCKED  -> refuses non-allowlisted kills or combined web + files prompts
-  └── agy fallback   -> non-interactive `agy -p "<prompt>" --mode auto`
+  ├── local:*        -> 0-token Win32 & local actions (apps, allowlisted kill, media,
+  │                     volume, time/date, countdown timer, workspace macros,
+  │                     Google search, lock/Modern Standby sleep)
+  ├── LOCAL:BLOCKED  -> refuses non-allowlisted voice kills or combined web + files prompts
+  └── Antigravity CLI fallback -> non-interactive `agy -p "<prompt>" --mode auto`
                         ├── agy       (no MCP servers)
                         ├── agy:web   (mcp-web.json -> fetch only)
                         └── agy:files (mcp-files.json -> filesystem only)
@@ -28,13 +29,17 @@ Rust local router (src-tauri/src/router.rs)
 
 ## Prerequisites (Windows 11)
 
-- **Rust** toolchain (`rustup` + MSVC build tools)
-- **Node.js** (LTS, includes `npm` and `npx`)
-- **`uv`** (`uv` + `uvx`, used to run isolated Python 3.12 workers for `faster-whisper`, `openWakeWord`, `kokoro-onnx`, and `mcp-server-fetch`)
-- **`agy` CLI** installed and authenticated on `PATH` (for non-local AI fallback queries)
 - **WebView2 Runtime** (pre-installed on Windows 11)
+- **`uv`** (`uv` + `uvx`, used to run isolated Python 3.12 workers for `faster-whisper`, `openWakeWord`, `kokoro-onnx`, and `mcp-server-fetch`)
+- **Node.js** (LTS, includes `npm` and `npx` — required for building from source and for the `mcp-files.json` filesystem MCP server)
+- **Rust** toolchain (`rustup` + MSVC build tools — required when building from source)
+- **Antigravity CLI (`agy`)** *(optional for local-only use; required for AI fallback queries)* — install the Antigravity CLI, ensure `agy` is on `PATH`, and sign in with your own account. Beck does not bundle an account or API keys. All local fast-path commands (app shortcuts, macros, countdown timer, media, volume, time/date, lock/sleep, Google search) work without `agy` installed or signed in.
 
 ## Quick Start
+
+**Option 1 — Pre-built Windows installer:** Download the latest `.exe` (NSIS) or `.msi` installer from [GitHub Releases](https://github.com/DevTamem/beck/releases).
+
+**Option 2 — Build and run from source:**
 
 ```powershell
 git clone https://github.com/DevTamem/beck.git
@@ -43,7 +48,12 @@ npm install
 npm run tauri dev
 ```
 
-Press **`Alt+Space`** to start listening and **`Alt+Space`** again to run the command (or interrupt active TTS speech and start a new recording). Press **`Escape`** while listening, running `agy`, or speaking to abort/stop immediately.
+Press **`Alt+Space`** to start listening and **`Alt+Space`** again to run the command (or interrupt active TTS speech and start a new recording). Press **`Escape`** while listening, running `agy`, or speaking to abort/stop immediately; when Beck is idle and a countdown timer has finished, **`Escape`** (or clicking the pill) dismisses the finished timer without cancelling an actively running one.
+
+## Countdown Timer & Workspace Macros
+
+- **Countdown timer (`local:timer`):** Single in-memory countdown timer tracked in Rust with `std::time::Instant` (cleared when Beck quits; starting a new timer replaces the active one). Supports natural durations and optional labels (`set a 5 minute coffee timer`, `timer for 10 minutes called pasta`, `countdown 1h 30m`, `remind me in 15 minutes to stretch`, `half an hour`, `a couple minutes`), plus `pause timer`, `resume timer`, `cancel timer`, and `how much time left` without colliding with `what time is it` or bare media `pause`/`resume`/`stop`. Renders a compact, non-focusable monochrome pill tightly sized to its bounds with a progress bar and minimal Pause/Resume/`×` controls; on completion it plays a soft Web Audio chime, speaks `"Timer done"` / `"<label> timer done"` if TTS is enabled, and auto-dismisses after 15 seconds.
+- **Workspace macros (`local:macro`):** Multi-step workflows defined in `%APPDATA%\com.devtamem.beck\macros.json` supporting `app` (with optional `args`, `cwd`, `skip_if_running`, `process`), `url` (`http://`, `https://`, `spotify:`), `folder`, `delay` (up to 5000 ms), `volume`, `media_key` (with optional `only_if_paused`), `kill` (with a protected-process blocklist), and `system` (`lock`, `sleep`, `display_off`) steps. Say a trigger directly or prefixed with `run`/`launch`/`start`/`activate`/`open`/`play`, or say `"list macros"` to inspect configured macros.
 
 ## Auto-Generated Config Files
 
@@ -52,10 +62,29 @@ On first launch, Beck creates its user-editable configs inside `%APPDATA%\com.de
 | File | Purpose |
 | :--- | :--- |
 | `shortcuts.json` | Live-reloaded app launchers (`spotify`, `discord`, `chrome`, `youtube`) and explicit `kill_allowlist` (`Spotify.exe`, `Discord.exe`, `chrome.exe`). |
+| `macros.json` | User-editable multi-step workspace macros (starter template includes `Dev Mode` and `Leaving Desk`). |
 | `mcp-files.json` | `stdio` MCP profile (`@modelcontextprotocol/server-filesystem`) scoped strictly to your resolved `Desktop` and `Documents` folders. |
 | `mcp-web.json` | `stdio` MCP profile (`mcp-server-fetch` via `uvx --python 3.12`) for webpage fetching/summarization. |
 | `wakeword.json` | Local `openWakeWord` (ONNX) settings. Defaults to `"enabled": false`, `"model": "hey_jarvis"`, `"threshold": 0.5`, `"cooldown_ms": 2000`, `"custom_model_path": null`. |
 | `tts.json` | Local `kokoro-onnx` TTS settings. Defaults to `"enabled": true`, `"voice": "af_heart"`, `"speed": 1.0`, `"max_chars": 450`, `"speak_local_actions": false`. |
+
+Minimal `%APPDATA%\com.devtamem.beck\macros.json` example:
+
+```json
+{
+  "macros": [
+    {
+      "name": "Leaving Desk",
+      "triggers": ["leaving desk", "step away", "brb"],
+      "steps": [
+        { "type": "media_key", "key": "stop" },
+        { "type": "volume", "mute": true },
+        { "type": "system", "action": "lock" }
+      ]
+    }
+  ]
+}
+```
 
 Optional environment variable: set `BECK_WHISPER_MODEL=small.en` (defaults to `base.en`) if you want a larger local Whisper model.
 
@@ -80,9 +109,9 @@ Minimal `%APPDATA%\com.devtamem.beck\tts.json`:
 
 `uv` automatically manages the isolated Python 3.12 dependencies (`kokoro-onnx`, `sounddevice`, `numpy`) on first launch—no global Python installs are needed. While Beck is speaking, wake-word detection stays paused until playback finishes or is interrupted with **`Escape`** / **`Alt+Space`**.
 
-## Optional Read-Only Allow-Rules for `agy`
+## Optional Read-Only Allow-Rules for Antigravity CLI (`agy`)
 
-Beck never reads or modifies `~/.gemini`. If you want `agy` to auto-approve read-only MCP tools without prompting, you can manually add narrow allow-rules to `%USERPROFILE%\.gemini\antigravity-cli\settings.json`:
+Beck never reads or modifies `~/.gemini`. If you want the Antigravity CLI (`agy`) to auto-approve read-only MCP tools without prompting, you can manually add narrow allow-rules to `%USERPROFILE%\.gemini\antigravity-cli\settings.json`:
 
 ```json
 {
@@ -108,8 +137,8 @@ Right-click the **Beck** tray icon:
 - **Open Config Folder** — opens `%APPDATA%\com.devtamem.beck`
 - **Wake Word** — toggles local `openWakeWord` detection on/off and persists `wakeword.json`
 - **Voice Replies** — toggles local `kokoro-onnx` TTS voice replies on/off and persists `tts.json`
-- **Launch at Startup** — toggles Windows startup via `tauri-plugin-autostart`
-- **Quit** — cleanly terminates the Whisper worker, wake-word worker, TTS worker, and any active `agy` child process tree before exiting
+- **Launch at Startup** — toggles Windows startup via `tauri-plugin-autostart` (release builds only; disabled in debug builds)
+- **Quit** — cleanly stops the timer thread, Whisper worker, wake-word worker, TTS worker, and any active `agy` child process tree before exiting
 
 ## Roadmap
 
@@ -119,4 +148,4 @@ Right-click the **Beck** tray icon:
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT — see [LICENSE](./LICENSE). For security details and contributing guidelines, see [SECURITY.md](./SECURITY.md) and [CONTRIBUTING.md](./CONTRIBUTING.md).
