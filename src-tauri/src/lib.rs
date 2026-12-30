@@ -2,6 +2,7 @@ mod audio;
 mod macros;
 mod mcp;
 mod router;
+mod timer;
 mod tts;
 mod wakeword;
 mod win32;
@@ -11,6 +12,7 @@ use audio::{
     SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
 };
 use router::WhisperWorker;
+use timer::{TimerManager, TimerStatePayload};
 use tts::{TtsConfig, TtsEventKind, TtsManager};
 use wakeword::{WakeWordConfig, WakeWordManager};
 use serde::Serialize;
@@ -118,6 +120,11 @@ fn sync_tray_icon(app: &AppHandle, status: &str) {
     }
 }
 
+const ASSISTANT_WINDOW_WIDTH: f64 = 520.0;
+const ASSISTANT_WINDOW_HEIGHT: f64 = 420.0;
+const COMPACT_TIMER_DEFAULT_WIDTH: f64 = 240.0;
+const COMPACT_TIMER_DEFAULT_HEIGHT: f64 = 52.0;
+
 struct BeckState {
     ui: Mutex<UiState>,
     recorder: Mutex<Option<(u64, RecordingHandle)>>,
@@ -128,6 +135,8 @@ struct BeckState {
     wakeword_cfg: Mutex<WakeWordConfig>,
     tts: TtsManager,
     tts_cfg: Mutex<TtsConfig>,
+    timer: TimerManager,
+    compact_bounds: Mutex<(f64, f64)>,
     busy: AtomicBool,
     hovered: AtomicBool,
     cursor_ignored: AtomicBool,
@@ -149,6 +158,8 @@ impl Default for BeckState {
             wakeword_cfg: Mutex::new(WakeWordConfig::default()),
             tts: TtsManager::default(),
             tts_cfg: Mutex::new(TtsConfig::default()),
+            timer: TimerManager::default(),
+            compact_bounds: Mutex::new((COMPACT_TIMER_DEFAULT_WIDTH, COMPACT_TIMER_DEFAULT_HEIGHT)),
             busy: AtomicBool::new(false),
             hovered: AtomicBool::new(false),
             cursor_ignored: AtomicBool::new(true),
@@ -194,8 +205,86 @@ fn refresh_escape_shortcut(app: &AppHandle) {
         .lock()
         .map(|ui| matches!(ui.status.as_str(), "listening" | "thinking" | "running"))
         .unwrap_or(false);
-    let want_escape = ui_needs_escape || state.tts.is_speaking();
+    let want_escape = ui_needs_escape || state.tts.is_speaking() || state.timer.is_finished();
     sync_escape_shortcut(app, want_escape);
+}
+
+fn should_keep_pill_visible(state: &BeckState) -> bool {
+    let ui_active = state
+        .ui
+        .lock()
+        .map(|ui| ui.status != "idle")
+        .unwrap_or(false);
+    ui_active || state.timer.is_active()
+}
+
+fn emit_timer_state(app: &AppHandle, payload: TimerStatePayload) {
+    refresh_escape_shortcut(app);
+
+    let app_for_emit = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let state = app_for_emit.state::<BeckState>();
+        let want_visible = should_keep_pill_visible(&state);
+        let ui_idle = state
+            .ui
+            .lock()
+            .map(|ui| ui.status == "idle")
+            .unwrap_or(true);
+
+        if want_visible && state.cursor_ignored.swap(false, Ordering::SeqCst) {
+            if let Some(window) = app_for_emit.get_webview_window("main") {
+                if ui_idle {
+                    let (w, h) = state
+                        .compact_bounds
+                        .lock()
+                        .map(|b| *b)
+                        .unwrap_or((COMPACT_TIMER_DEFAULT_WIDTH, COMPACT_TIMER_DEFAULT_HEIGHT));
+                    position_pill_with_size(&window, w, h);
+                } else {
+                    position_pill_with_size(
+                        &window,
+                        ASSISTANT_WINDOW_WIDTH,
+                        ASSISTANT_WINDOW_HEIGHT,
+                    );
+                }
+                let _ = window.set_ignore_cursor_events(false);
+                let _ = window.show();
+            }
+        }
+
+        if let Err(emit_err) = app_for_emit.emit("timer-state", &payload) {
+            eprintln!("Failed to emit timer-state event: {emit_err}");
+        }
+
+        if !want_visible && !state.cursor_ignored.swap(true, Ordering::SeqCst) {
+            if let Some(window) = app_for_emit.get_webview_window("main") {
+                let _ = window.set_ignore_cursor_events(true);
+                let _ = window.hide();
+            }
+        }
+    }) {
+        eprintln!("Failed to dispatch timer-state emit to main thread: {err}");
+    }
+}
+
+fn handle_timer_finished(app: &AppHandle, label: Option<String>) {
+    let state = app.state::<BeckState>();
+    let tts_cfg = state
+        .tts_cfg
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    if tts_cfg.enabled {
+        let raw_speech = timer::completion_speech(label.as_deref());
+        let spoken = tts::sanitize_for_speech(&raw_speech, tts_cfg.max_chars);
+        if !spoken.is_empty()
+            && state
+                .tts
+                .speak(&spoken, &tts_cfg.voice, tts_cfg.speed)
+        {
+            refresh_escape_shortcut(app);
+        }
+    }
 }
 
 fn auto_dismiss_delay_ms(ui: &UiState) -> Option<u64> {
@@ -205,6 +294,7 @@ fn auto_dismiss_delay_ms(ui: &UiState) -> Option<u64> {
                 match ui.route_detail.as_str() {
                     "blocked" => Some(8000),
                     "time" | "date" | "hint" | "info" => Some(3500),
+                    "timer" => Some(2500),
                     _ => Some(1500),
                 }
             } else {
@@ -264,27 +354,47 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
         ui.clone()
     };
 
+    let state_ref = app.state::<BeckState>();
     let want_escape = matches!(
         snapshot.status.as_str(),
         "listening" | "thinking" | "running"
-    ) || app.state::<BeckState>().tts.is_speaking();
+    ) || state_ref.tts.is_speaking()
+        || state_ref.timer.is_finished();
     sync_escape_shortcut(app, want_escape);
 
     if snapshot.status == "idle" || snapshot.status == "listening" {
-        app.state::<BeckState>()
-            .hovered
-            .store(false, Ordering::SeqCst);
+        state_ref.hovered.store(false, Ordering::SeqCst);
     }
 
     let app_for_emit = app.clone();
     let payload = snapshot.clone();
     if let Err(err) = app.run_on_main_thread(move || {
         let state = app_for_emit.state::<BeckState>();
-        let is_idle = payload.status == "idle";
+        let want_visible = should_keep_pill_visible(&state);
+        let ui_active = payload.status != "idle";
 
-        if !is_idle && state.cursor_ignored.swap(false, Ordering::SeqCst) {
+        if ui_active {
             if let Some(window) = app_for_emit.get_webview_window("main") {
-                position_pill(&window);
+                position_pill_with_size(&window, ASSISTANT_WINDOW_WIDTH, ASSISTANT_WINDOW_HEIGHT);
+            }
+        }
+
+        if want_visible && state.cursor_ignored.swap(false, Ordering::SeqCst) {
+            if let Some(window) = app_for_emit.get_webview_window("main") {
+                if ui_active {
+                    position_pill_with_size(
+                        &window,
+                        ASSISTANT_WINDOW_WIDTH,
+                        ASSISTANT_WINDOW_HEIGHT,
+                    );
+                } else {
+                    let (w, h) = state
+                        .compact_bounds
+                        .lock()
+                        .map(|b| *b)
+                        .unwrap_or((COMPACT_TIMER_DEFAULT_WIDTH, COMPACT_TIMER_DEFAULT_HEIGHT));
+                    position_pill_with_size(&window, w, h);
+                }
                 let _ = window.set_ignore_cursor_events(false);
                 let _ = window.show();
             }
@@ -296,7 +406,7 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
 
         sync_tray_icon(&app_for_emit, &payload.status);
 
-        if is_idle && !state.cursor_ignored.swap(true, Ordering::SeqCst) {
+        if !want_visible && !state.cursor_ignored.swap(true, Ordering::SeqCst) {
             if let Some(window) = app_for_emit.get_webview_window("main") {
                 let _ = window.set_ignore_cursor_events(true);
                 let _ = window.hide();
@@ -312,6 +422,10 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
 }
 
 fn position_pill(window: &WebviewWindow) {
+    position_pill_with_size(window, ASSISTANT_WINDOW_WIDTH, ASSISTANT_WINDOW_HEIGHT);
+}
+
+fn position_pill_with_size(window: &WebviewWindow, logical_w: f64, logical_h: f64) {
     let monitor = window
         .primary_monitor()
         .ok()
@@ -324,16 +438,31 @@ fn position_pill(window: &WebviewWindow) {
 
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
-    let win_size = window.outer_size().unwrap_or(PhysicalSize::new(
-        (520.0 * scale).round() as u32,
-        (420.0 * scale).round() as u32,
-    ));
+    let clamped_w = logical_w.clamp(120.0, ASSISTANT_WINDOW_WIDTH);
+    let clamped_h = logical_h.clamp(36.0, ASSISTANT_WINDOW_HEIGHT);
+    let phys_w = (clamped_w * scale).ceil() as u32;
+    let phys_h = (clamped_h * scale).ceil() as u32;
 
     let bottom_margin = (48.0 * scale).round() as i32;
-    let x = work.position.x + ((work.size.width as i32 - win_size.width as i32) / 2);
-    let y = work.position.y + work.size.height as i32 - win_size.height as i32 - bottom_margin;
+    let x = work.position.x + ((work.size.width as i32 - phys_w as i32) / 2);
+    let y = (work.position.y + work.size.height as i32 - phys_h as i32 - bottom_margin)
+        .max(work.position.y);
 
-    let _ = window.set_position(PhysicalPosition::new(x, y.max(work.position.y)));
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        if win32::set_window_bounds_no_activate(
+            hwnd.0 as isize,
+            x,
+            y,
+            phys_w as i32,
+            phys_h as i32,
+        ) {
+            return;
+        }
+    }
+
+    let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
 fn take_active_recorder(app: &AppHandle, expected_session: Option<u64>) -> Option<RecordingHandle> {
@@ -521,6 +650,7 @@ fn shutdown_worker(app: &AppHandle) {
     if state.escape_registered.swap(false, Ordering::SeqCst) {
         let _ = app.global_shortcut().unregister(escape_shortcut());
     }
+    state.timer.shutdown();
     state.tts.shutdown(true);
     state.wakeword.stop(true);
     abort_active_agy(app, true);
@@ -654,7 +784,12 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
 
         let route_result = {
             let state = app.state::<BeckState>();
-            router::route_transcript(&transcript, &state.active_agy_pid, cfg_dir.as_deref())
+            router::route_transcript(
+                &transcript,
+                &state.active_agy_pid,
+                cfg_dir.as_deref(),
+                &state.timer,
+            )
         };
 
         if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
@@ -916,6 +1051,67 @@ fn dismiss(app: AppHandle) {
 }
 
 #[tauri::command]
+fn get_timer_state(state: State<'_, BeckState>) -> TimerStatePayload {
+    state.timer.snapshot()
+}
+
+#[tauri::command]
+fn dismiss_timer(app: AppHandle) {
+    let state = app.state::<BeckState>();
+    if state.timer.is_finished() {
+        state.tts.stop_speaking();
+    }
+    let _ = state.timer.dismiss();
+}
+
+#[tauri::command]
+fn pause_timer(app: AppHandle) {
+    let _ = app.state::<BeckState>().timer.pause();
+}
+
+#[tauri::command]
+fn resume_timer(app: AppHandle) {
+    let _ = app.state::<BeckState>().timer.resume();
+}
+
+#[tauri::command]
+fn cancel_timer(app: AppHandle) {
+    let state = app.state::<BeckState>();
+    if state.timer.is_finished() {
+        state.tts.stop_speaking();
+    }
+    let _ = state.timer.cancel();
+}
+
+#[tauri::command]
+fn set_pill_bounds(app: AppHandle, width: f64, height: f64) {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let clamped_w = width.clamp(120.0, ASSISTANT_WINDOW_WIDTH);
+    let clamped_h = height.clamp(36.0, ASSISTANT_WINDOW_HEIGHT);
+    let state = app.state::<BeckState>();
+    if let Ok(mut bounds) = state.compact_bounds.lock() {
+        *bounds = (clamped_w, clamped_h);
+    }
+
+    let app_for_resize = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_for_resize.state::<BeckState>();
+        let ui_idle = state
+            .ui
+            .lock()
+            .map(|ui| ui.status == "idle")
+            .unwrap_or(true);
+        if ui_idle && state.timer.is_active() {
+            if let Some(window) = app_for_resize.get_webview_window("main") {
+                position_pill_with_size(&window, clamped_w, clamped_h);
+            }
+        }
+    });
+}
+
+#[tauri::command]
 fn set_hovered(app: AppHandle, hovered: bool) {
     let state = app.state::<BeckState>();
     state.hovered.store(hovered, Ordering::SeqCst);
@@ -953,7 +1149,18 @@ pub fn run() {
                     if shortcut == &alt_space {
                         toggle_recording_internal(app.clone());
                     } else if shortcut == &esc_key {
-                        dismiss_internal(app);
+                        let state = app.state::<BeckState>();
+                        let ui_idle = state
+                            .ui
+                            .lock()
+                            .map(|ui| ui.status == "idle")
+                            .unwrap_or(true);
+                        if ui_idle && state.timer.is_finished() {
+                            state.tts.stop_speaking();
+                            let _ = state.timer.dismiss();
+                        } else {
+                            dismiss_internal(app);
+                        }
                     }
                 })
                 .build(),
@@ -1239,6 +1446,13 @@ pub fn run() {
                 }
             }
 
+            let app_for_timer_state = handle.clone();
+            let app_for_timer_done = handle.clone();
+            app.state::<BeckState>().timer.init(
+                move |payload| emit_timer_state(&app_for_timer_state, payload),
+                move |label| handle_timer_finished(&app_for_timer_done, label),
+            );
+
             prewarm_worker(handle.clone());
             Ok(())
         })
@@ -1246,7 +1460,13 @@ pub fn run() {
             get_state,
             toggle_recording,
             dismiss,
-            set_hovered
+            set_hovered,
+            get_timer_state,
+            dismiss_timer,
+            pause_timer,
+            resume_timer,
+            cancel_timer,
+            set_pill_bounds
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
