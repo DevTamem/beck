@@ -3,8 +3,9 @@
 
 ## Verification
 - [ ] `npm run build` passes cleanly
-- [ ] `cargo build --manifest-path src-tauri/Cargo.toml` passes cleanly
+- [ ] `cargo check --manifest-path src-tauri/Cargo.toml` passes cleanly (0 warnings)
 - [ ] `cargo test --manifest-path src-tauri/Cargo.toml` passes cleanly
+- [ ] `python -m py_compile` passes for any modified `scripts/*.py` files
 
 ## Security & Hygiene Checklist
 - [ ] `src-tauri/capabilities/default.json` was not widened (no wildcard scopes)
@@ -12,4 +13,4 @@
 - [ ] `~/.gemini` is not read or modified
 - [ ] `filesystem` and `fetch` MCP profiles remain strictly isolated (`stdio` only)
 - [ ] No `dangerouslySetInnerHTML` / `rehype-raw` added
-- [ ] No runtime configs (`shortcuts.json`, `mcp*.json`, `wakeword.json`), personal paths, secrets, or model binaries staged
+- [ ] No runtime configs (`shortcuts.json`, `macros.json`, `mcp*.json`, `wakeword.json`, `tts.json`), personal paths, secrets, or model binaries staged
