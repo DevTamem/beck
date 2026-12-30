@@ -1,5 +1,6 @@
 use crate::macros;
 use crate::mcp::{self, McpProfile};
+use crate::timer::TimerManager;
 use crate::win32;
 use chrono::Local;
 use serde::Deserialize;
@@ -631,9 +632,434 @@ fn parse_google_query(normalized: &str) -> Option<&str> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimerCommand {
+    Start {
+        duration_secs: u64,
+        label: Option<String>,
+    },
+    Pause,
+    Resume,
+    Cancel,
+    Check,
+}
+
+fn unit_seconds(unit: &str) -> Option<u64> {
+    match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3600),
+        _ => None,
+    }
+}
+
+fn parse_attached_duration(token: &str) -> Option<u64> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+
+    let mut i = 0;
+    let mut total: u64 = 0;
+    let mut segments = 0;
+
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let value = token[num_start..i].parse::<u64>().ok()?;
+
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == unit_start {
+            return None;
+        }
+        let mult = unit_seconds(&token[unit_start..i])?;
+        total = total.saturating_add(value.saturating_mul(mult));
+        segments += 1;
+    }
+
+    if segments > 0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+fn parse_timer_word_unit(word: &str) -> Option<u64> {
+    match word {
+        "zero" => Some(0),
+        "one" => Some(1),
+        "two" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        "thirteen" => Some(13),
+        "fourteen" => Some(14),
+        "fifteen" => Some(15),
+        "sixteen" => Some(16),
+        "seventeen" => Some(17),
+        "eighteen" => Some(18),
+        "nineteen" => Some(19),
+        _ => None,
+    }
+}
+
+fn parse_timer_tens(word: &str) -> Option<u64> {
+    match word {
+        "twenty" => Some(20),
+        "thirty" => Some(30),
+        "forty" | "fourty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
+        _ => None,
+    }
+}
+
+fn parse_timer_number_tokens(tokens: &[&str]) -> Option<(u64, usize)> {
+    let first = *tokens.first()?;
+    if let Ok(n) = first.parse::<u64>() {
+        return Some((n, 1));
+    }
+    if let Some(tens) = parse_timer_tens(first) {
+        if let Some(second) = tokens.get(1) {
+            if let Some(ones) = parse_timer_word_unit(second) {
+                if (1..=9).contains(&ones) {
+                    return Some((tens + ones, 2));
+                }
+            }
+        }
+        return Some((tens, 1));
+    }
+    if let Some(u) = parse_timer_word_unit(first) {
+        return Some((u, 1));
+    }
+    None
+}
+
+fn parse_duration_segment(tokens: &[&str]) -> Option<(u64, usize)> {
+    let first = *tokens.first()?;
+
+    if let Some(secs) = parse_attached_duration(first) {
+        return Some((secs, 1));
+    }
+
+    // Spoken shorthands: "half an hour", "a half hour", "half hour"
+    if tokens.len() >= 3
+        && ((tokens[0] == "half" && tokens[1] == "an" && tokens[2] == "hour")
+            || (tokens[0] == "a" && tokens[1] == "half" && tokens[2] == "hour"))
+    {
+        return Some((1800, 3));
+    }
+    if tokens.len() >= 2 && tokens[0] == "half" && tokens[1] == "hour" {
+        return Some((1800, 2));
+    }
+
+    // Spoken shorthands: "[a] couple [of] <unit>"
+    if tokens.len() >= 4 && tokens[0] == "a" && tokens[1] == "couple" && tokens[2] == "of" {
+        if let Some(mult) = unit_seconds(tokens[3]) {
+            return Some((2u64.saturating_mul(mult), 4));
+        }
+    }
+    if tokens.len() >= 3 && tokens[0] == "a" && tokens[1] == "couple" {
+        if let Some(mult) = unit_seconds(tokens[2]) {
+            return Some((2u64.saturating_mul(mult), 3));
+        }
+    }
+    if tokens.len() >= 3 && tokens[0] == "couple" && tokens[1] == "of" {
+        if let Some(mult) = unit_seconds(tokens[2]) {
+            return Some((2u64.saturating_mul(mult), 3));
+        }
+    }
+    if tokens.len() >= 2 && tokens[0] == "couple" {
+        if let Some(mult) = unit_seconds(tokens[1]) {
+            return Some((2u64.saturating_mul(mult), 2));
+        }
+    }
+
+    // Spoken shorthands: "a <unit>" / "an <unit>"
+    if tokens.len() >= 2 && (tokens[0] == "a" || tokens[0] == "an") {
+        if let Some(mult) = unit_seconds(tokens[1]) {
+            return Some((mult, 2));
+        }
+    }
+
+    // Standard "<number> <unit>"
+    let (value, num_consumed) = parse_timer_number_tokens(tokens)?;
+    let unit = *tokens.get(num_consumed)?;
+    let mult = unit_seconds(unit)?;
+    Some((value.saturating_mul(mult), num_consumed + 1))
+}
+
+fn parse_duration_tokens(tokens: &[&str]) -> Option<(u64, usize)> {
+    let (mut total, mut pos) = parse_duration_segment(tokens)?;
+
+    while pos < tokens.len() {
+        let try_pos = if tokens[pos] == "and" { pos + 1 } else { pos };
+        if let Some((seg_secs, seg_consumed)) = parse_duration_segment(&tokens[try_pos..]) {
+            total = total.saturating_add(seg_secs);
+            pos = try_pos + seg_consumed;
+        } else {
+            break;
+        }
+    }
+
+    Some((total, pos))
+}
+
+fn strip_trailing_timer_filler(normalized: &str) -> &str {
+    let mut s = normalized.trim();
+    loop {
+        if let Some(rest) = s.strip_suffix(" thank you") {
+            s = rest.trim_end();
+        } else if let Some(rest) = s.strip_suffix(" please") {
+            s = rest.trim_end();
+        } else if let Some(rest) = s.strip_suffix(" thanks") {
+            s = rest.trim_end();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn extract_trailing_label(rest: &[&str], prefixes: &[&str]) -> Option<Option<String>> {
+    if rest.is_empty() {
+        return Some(None);
+    }
+    if prefixes.contains(&rest[0]) && rest.len() > 1 {
+        return Some(Some(rest[1..].join(" ")));
+    }
+    None
+}
+
+pub fn parse_timer_command(normalized: &str) -> Option<TimerCommand> {
+    let s = strip_trailing_timer_filler(normalized);
+    if s.is_empty() {
+        return None;
+    }
+
+    // Pause aliases (never bare "pause").
+    if matches!(
+        s,
+        "pause timer"
+            | "pause the timer"
+            | "pause time"
+            | "pause the time"
+            | "pause countdown"
+            | "pause the countdown"
+            | "hold timer"
+            | "hold the timer"
+            | "hold time"
+            | "hold the time"
+            | "freeze timer"
+            | "freeze the timer"
+            | "freeze time"
+            | "freeze the time"
+    ) {
+        return Some(TimerCommand::Pause);
+    }
+
+    // Resume aliases (never bare "resume").
+    if matches!(
+        s,
+        "resume timer"
+            | "resume the timer"
+            | "resume time"
+            | "resume the time"
+            | "resume countdown"
+            | "resume the countdown"
+            | "unpause timer"
+            | "unpause the timer"
+            | "unpause time"
+            | "unpause the time"
+            | "continue timer"
+            | "continue the timer"
+            | "continue time"
+            | "continue the time"
+    ) {
+        return Some(TimerCommand::Resume);
+    }
+
+    // Cancel / stop aliases (never bare "stop").
+    if matches!(
+        s,
+        "cancel timer"
+            | "cancel the timer"
+            | "cancel time"
+            | "cancel the time"
+            | "cancel countdown"
+            | "cancel the countdown"
+            | "stop timer"
+            | "stop the timer"
+            | "stop time"
+            | "stop the time"
+            | "stop countdown"
+            | "stop the countdown"
+            | "clear timer"
+            | "clear the timer"
+            | "clear time"
+            | "clear the time"
+            | "delete timer"
+            | "delete the timer"
+            | "delete time"
+            | "delete the time"
+            | "kill timer"
+            | "kill the timer"
+            | "kill time"
+            | "kill the time"
+            | "end timer"
+            | "end the timer"
+            | "end time"
+            | "end the time"
+            | "dismiss timer"
+            | "dismiss the timer"
+            | "dismiss time"
+            | "dismiss the time"
+            | "reset timer"
+            | "reset the timer"
+            | "reset time"
+            | "reset the time"
+    ) {
+        return Some(TimerCommand::Cancel);
+    }
+
+    // Check remaining aliases (never "what time is it").
+    if matches!(
+        s,
+        "how much time left"
+            | "how much time is left"
+            | "how much time left on the timer"
+            | "how much time is left on the timer"
+            | "how long left"
+            | "how long is left"
+            | "how long left on the timer"
+            | "how long is left on the timer"
+            | "time left"
+            | "time remaining"
+            | "check timer"
+            | "check the timer"
+            | "timer status"
+            | "whats the timer"
+            | "what is the timer"
+            | "whats left on the timer"
+            | "what is left on the timer"
+    ) {
+        return Some(TimerCommand::Check);
+    }
+
+    // Start alias: "remind me in <dur> [to/for <label>]"
+    if let Some(rest_str) = s.strip_prefix("remind me in ") {
+        let tokens: Vec<&str> = rest_str.split_whitespace().collect();
+        let (duration_secs, consumed) = parse_duration_tokens(&tokens)?;
+        let label = extract_trailing_label(&tokens[consumed..], &["to", "for"])?;
+        return Some(TimerCommand::Start {
+            duration_secs,
+            label,
+        });
+    }
+
+    // Start aliases:
+    // - "(set|sit|sat|said|start) [a] (timer|time|countdown) [for] <dur> [for/called/named <label>]"
+    // - "(timer|countdown) [for] <dur> [for/called/named <label>]"
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    if let Some(&first) = tokens.first() {
+        let after_header: Option<&[&str]> = if matches!(first, "timer" | "countdown") {
+            Some(&tokens[1..])
+        } else if matches!(first, "set" | "sit" | "sat" | "said" | "start") {
+            let mut idx = 1;
+            if tokens.get(idx) == Some(&"a") {
+                idx += 1;
+            }
+            if matches!(tokens.get(idx), Some(&"timer" | &"time" | &"countdown")) {
+                Some(&tokens[idx + 1..])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(rest) = after_header {
+            let start_idx = usize::from(rest.first() == Some(&"for"));
+            if let Some((duration_secs, consumed)) = parse_duration_tokens(&rest[start_idx..]) {
+                if let Some(label) = extract_trailing_label(
+                    &rest[start_idx + consumed..],
+                    &["for", "called", "named"],
+                ) {
+                    return Some(TimerCommand::Start {
+                        duration_secs,
+                        label,
+                    });
+                }
+            }
+        }
+    }
+
+    // Start aliases: "(set|sit|sat|said|start) [a] <dur> [label] (timer|time|countdown)"
+    if matches!(
+        tokens.first(),
+        Some(&"set" | &"sit" | &"sat" | &"said" | &"start")
+    ) {
+        let rest = &tokens[1..];
+        let parsed = parse_duration_tokens(rest).or_else(|| {
+            if rest.first() == Some(&"a") {
+                parse_duration_tokens(&rest[1..]).map(|(dur, c)| (dur, c + 1))
+            } else {
+                None
+            }
+        });
+
+        if let Some((duration_secs, consumed)) = parsed {
+            let tail = &rest[consumed..];
+            if tail.is_empty() {
+                return None;
+            }
+            if matches!(tail.last(), Some(&"timer" | &"time" | &"countdown")) {
+                let mid = &tail[..tail.len() - 1];
+                let label = if mid.is_empty() {
+                    None
+                } else {
+                    Some(mid.join(" "))
+                };
+                return Some(TimerCommand::Start {
+                    duration_secs,
+                    label,
+                });
+            }
+            if matches!(tail.first(), Some(&"timer" | &"time" | &"countdown")) {
+                let label = extract_trailing_label(&tail[1..], &["for", "called", "named"])?;
+                return Some(TimerCommand::Start {
+                    duration_secs,
+                    label,
+                });
+            }
+        }
+    }
+
+    None
+}
+
 enum LocalAction<'a> {
     Time,
     Date,
+    Timer(TimerCommand),
     MediaPlayPause,
     MediaNext,
     MediaPrev,
@@ -671,7 +1097,9 @@ fn match_builtin_local(normalized: &str) -> Option<LocalAction<'_>> {
         "lock" | "lock screen" | "lock computer" => Some(LocalAction::LockScreen),
         "sleep" | "put computer to sleep" | "sleep computer" => Some(LocalAction::SleepComputer),
         _ => {
-            if let Some(level) = parse_set_volume(normalized) {
+            if let Some(timer_cmd) = parse_timer_command(normalized) {
+                Some(LocalAction::Timer(timer_cmd))
+            } else if let Some(level) = parse_set_volume(normalized) {
                 Some(LocalAction::VolumeSet(level))
             } else if let Some(query) = parse_google_query(normalized) {
                 Some(LocalAction::GoogleSearch(query))
@@ -686,6 +1114,7 @@ fn builtin_detail(action: &LocalAction<'_>) -> &'static str {
     match action {
         LocalAction::Time => "time",
         LocalAction::Date => "date",
+        LocalAction::Timer(_) => "timer",
         LocalAction::MediaPlayPause | LocalAction::MediaNext | LocalAction::MediaPrev => "media",
         LocalAction::VolumeMute
         | LocalAction::VolumeUp
@@ -847,6 +1276,7 @@ pub fn route_transcript(
     transcript: &str,
     active_agy_pid: &Mutex<Option<u32>>,
     mcp_workspace_dir: Option<&Path>,
+    timer: &TimerManager,
 ) -> Result<RouteOutcome, String> {
     let started = Instant::now();
     let (normalized, was_deduped) = normalize_transcript(transcript);
@@ -865,6 +1295,19 @@ pub fn route_transcript(
         let output = match action {
             LocalAction::Time => Local::now().format("%-I:%M %p").to_string(),
             LocalAction::Date => Local::now().format("%A, %B %-d, %Y").to_string(),
+            LocalAction::Timer(cmd) => match cmd {
+                TimerCommand::Start {
+                    duration_secs,
+                    label,
+                } => match timer.start(duration_secs, label) {
+                    Ok(msg) => msg,
+                    Err(msg) => msg,
+                },
+                TimerCommand::Pause => timer.pause(),
+                TimerCommand::Resume => timer.resume(),
+                TimerCommand::Cancel => timer.cancel(),
+                TimerCommand::Check => timer.remaining().1,
+            },
             LocalAction::MediaPlayPause => {
                 win32::media_play_pause()?;
                 "Toggled playback".to_string()
@@ -1067,4 +1510,260 @@ pub fn route_transcript(
         output: result_text,
         elapsed_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(raw: &str) -> Option<TimerCommand> {
+        let (norm, _) = normalize_transcript(raw);
+        parse_timer_command(&norm)
+    }
+
+    #[test]
+    fn parses_single_and_compound_durations() {
+        assert_eq!(
+            parse("timer 30s"),
+            Some(TimerCommand::Start {
+                duration_secs: 30,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a timer for 1h 15m"),
+            Some(TimerCommand::Start {
+                duration_secs: 4500,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("countdown for 2 minutes 30 seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 150,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("timer 1m30s"),
+            Some(TimerCommand::Start {
+                duration_secs: 90,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set timer for 1 hour and 15 minutes"),
+            Some(TimerCommand::Start {
+                duration_secs: 4500,
+                label: None
+            })
+        );
+    }
+
+    #[test]
+    fn parses_spoken_shorthands_and_number_words() {
+        assert_eq!(
+            parse("set a timer for a second"),
+            Some(TimerCommand::Start {
+                duration_secs: 1,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a minute timer"),
+            Some(TimerCommand::Start {
+                duration_secs: 60,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("timer for an hour"),
+            Some(TimerCommand::Start {
+                duration_secs: 3600,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a timer for half an hour"),
+            Some(TimerCommand::Start {
+                duration_secs: 1800,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a timer for a couple minutes"),
+            Some(TimerCommand::Start {
+                duration_secs: 120,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("start a five minute timer"),
+            Some(TimerCommand::Start {
+                duration_secs: 300,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("timer for forty-five seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 45,
+                label: None
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_labels_and_handles_zero_duration() {
+        assert_eq!(
+            parse("Set a 5 minute coffee timer."),
+            Some(TimerCommand::Start {
+                duration_secs: 300,
+                label: Some("coffee".to_string())
+            })
+        );
+        assert_eq!(
+            parse("timer for 10 minutes called pasta"),
+            Some(TimerCommand::Start {
+                duration_secs: 600,
+                label: Some("pasta".to_string())
+            })
+        );
+        assert_eq!(
+            parse("remind me in 15 minutes to stretch"),
+            Some(TimerCommand::Start {
+                duration_secs: 900,
+                label: Some("stretch".to_string())
+            })
+        );
+        assert_eq!(
+            parse("set a timer for 0 seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 0,
+                label: None
+            })
+        );
+    }
+
+    #[test]
+    fn matches_all_control_and_query_alias_groups() {
+        for cmd in [
+            "pause timer",
+            "pause the timer",
+            "pause countdown",
+            "hold timer",
+            "hold the timer",
+            "freeze timer",
+            "pause timer please!",
+        ] {
+            assert_eq!(parse(cmd), Some(TimerCommand::Pause), "failed for {cmd}");
+        }
+
+        for cmd in [
+            "resume timer",
+            "resume the timer",
+            "unpause timer",
+            "unpause the timer",
+            "continue timer",
+            "continue the timer",
+        ] {
+            assert_eq!(parse(cmd), Some(TimerCommand::Resume), "failed for {cmd}");
+        }
+
+        for cmd in [
+            "cancel timer",
+            "cancel the timer",
+            "stop timer",
+            "stop the timer",
+            "clear timer",
+            "clear the timer",
+            "delete timer",
+            "kill timer",
+            "end timer",
+            "dismiss timer",
+            "reset timer",
+        ] {
+            assert_eq!(parse(cmd), Some(TimerCommand::Cancel), "failed for {cmd}");
+        }
+
+        for cmd in [
+            "how much time left",
+            "how much time is left?",
+            "how long left",
+            "how long is left",
+            "time left",
+            "time remaining",
+            "check timer",
+            "check the timer",
+            "timer status",
+            "what's the timer",
+            "whats the timer",
+        ] {
+            assert_eq!(parse(cmd), Some(TimerCommand::Check), "failed for {cmd}");
+        }
+    }
+
+    #[test]
+    fn avoids_collisions_with_clock_media_and_general_queries() {
+        assert_eq!(predict_target("what time is it", None), ("local", "time"));
+        assert_eq!(predict_target("pause", None), ("local", "media"));
+        assert_eq!(predict_target("resume", None), ("local", "media"));
+        for non_timer in [
+            "what time is it",
+            "what's the time",
+            "check the time",
+            "tell me the time",
+            "it is time for bed",
+            "he sat for 10 seconds",
+            "pause",
+            "resume",
+            "stop",
+            "what is a timer in rust",
+        ] {
+            assert_eq!(parse(non_timer), None, "should not match '{non_timer}'");
+        }
+        assert_eq!(predict_target("what is a timer in rust", None), ("agy", ""));
+    }
+
+    #[test]
+    fn matches_anchored_whisper_mistranscriptions() {
+        assert_eq!(
+            parse("sit a timer for 10 seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 10,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("sat a 5 minute coffee time"),
+            Some(TimerCommand::Start {
+                duration_secs: 300,
+                label: Some("coffee".to_string())
+            })
+        );
+        assert_eq!(
+            parse("said a timer for 2 minutes"),
+            Some(TimerCommand::Start {
+                duration_secs: 120,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a 10 second coffee time"),
+            Some(TimerCommand::Start {
+                duration_secs: 10,
+                label: Some("coffee".to_string())
+            })
+        );
+        assert_eq!(
+            parse("set time for 30 seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 30,
+                label: None
+            })
+        );
+        assert_eq!(parse("pause the time"), Some(TimerCommand::Pause));
+        assert_eq!(parse("resume the time"), Some(TimerCommand::Resume));
+        assert_eq!(parse("cancel the time"), Some(TimerCommand::Cancel));
+    }
 }

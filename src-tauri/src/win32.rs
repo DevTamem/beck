@@ -40,8 +40,9 @@ mod imp {
         SWFO_NEEDDISPATCH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW, GWL_EXSTYLE, HWND_BROADCAST,
-        SC_MONITORPOWER, SW_HIDE, SW_SHOWNORMAL, WM_SYSCOMMAND, WS_EX_NOACTIVATE,
+        GetWindowLongPtrW, PostMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE,
+        HWND_BROADCAST, SC_MONITORPOWER, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SW_HIDE, SW_SHOWNORMAL, WM_SYSCOMMAND, WS_EX_NOACTIVATE,
     };
 
     fn send_vk(vk: VIRTUAL_KEY, count: usize) -> Result<(), String> {
@@ -494,6 +495,31 @@ mod imp {
             }
         }
     }
+
+    pub fn set_window_bounds_no_activate(
+        hwnd_raw: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        if hwnd_raw == 0 || width <= 0 || height <= 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            )
+            .is_ok()
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -552,6 +578,15 @@ mod imp {
         Err("SetSuspendState requires Windows".to_string())
     }
     pub fn apply_no_activate(_hwnd_raw: isize) {}
+    pub fn set_window_bounds_no_activate(
+        _hwnd_raw: isize,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> bool {
+        false
+    }
 }
 
 pub use imp::*;

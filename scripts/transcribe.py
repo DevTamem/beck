@@ -21,7 +21,8 @@ if hasattr(sys.stdin, "reconfigure"):
 INITIAL_PROMPT = (
     "Beck. What time is it? Today's date. Play, pause, next, previous, mute, unmute, "
     "volume, sleep, lock, open, kill, Spotify, Discord, YouTube, GitHub, Google, Rust. "
-    "Launch dev mode, play my liked songs on Spotify."
+    "Launch dev mode, play my liked songs on Spotify. "
+    "Set a timer, countdown, pause timer, resume timer, cancel timer, done coding, leaving desk."
 )
 
 
