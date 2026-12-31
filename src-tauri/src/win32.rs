@@ -32,7 +32,7 @@ mod imp {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+        VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_VOLUME_DOWN, VK_VOLUME_UP,
     };
     use windows::Win32::UI::Shell::{
         IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellView, IShellWindows,
@@ -133,8 +133,56 @@ mod imp {
         }
     }
 
-    pub fn volume_mute() -> Result<(), String> {
-        send_vk(VK_VOLUME_MUTE, 1)
+    fn with_default_audio_endpoint<T>(
+        f: impl FnOnce(&IAudioEndpointVolume) -> Result<T, String>,
+    ) -> Result<T, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                return Err(format!("COM initialization failed: {hr}"));
+            }
+
+            let result = (|| -> Result<T, String> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(|e| format!("Failed to create MMDeviceEnumerator: {e}"))?;
+                let device = enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .map_err(|e| format!("Failed to get default audio output device: {e}"))?;
+                let endpoint: IAudioEndpointVolume = device
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("Failed to activate IAudioEndpointVolume: {e}"))?;
+                f(&endpoint)
+            })();
+
+            if should_uninit {
+                CoUninitialize();
+            }
+
+            result
+        }
+    }
+
+    pub fn set_master_mute(muted: bool) -> Result<(), String> {
+        with_default_audio_endpoint(|endpoint| unsafe {
+            endpoint
+                .SetMute(muted, std::ptr::null())
+                .map_err(|e| format!("Failed to set master mute: {e}"))
+        })
+    }
+
+    pub fn volume_mute() -> Result<bool, String> {
+        with_default_audio_endpoint(|endpoint| unsafe {
+            let current = endpoint
+                .GetMute()
+                .map_err(|e| format!("Failed to query master mute state: {e}"))?;
+            let next = !current.as_bool();
+            endpoint
+                .SetMute(next, std::ptr::null())
+                .map_err(|e| format!("Failed to toggle master mute: {e}"))?;
+            Ok(next)
+        })
     }
 
     pub fn volume_up_step() -> Result<(), String> {
@@ -149,35 +197,11 @@ mod imp {
         let clamped = percent.min(100);
         let scalar = (clamped as f32) / 100.0;
 
-        unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let should_uninit = hr == S_OK || hr == S_FALSE;
-            if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-                return Err(format!("COM initialization failed: {hr}"));
-            }
-
-            let result = (|| -> Result<(), String> {
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                        .map_err(|e| format!("Failed to create MMDeviceEnumerator: {e}"))?;
-                let device = enumerator
-                    .GetDefaultAudioEndpoint(eRender, eConsole)
-                    .map_err(|e| format!("Failed to get default audio output device: {e}"))?;
-                let endpoint: IAudioEndpointVolume = device
-                    .Activate(CLSCTX_ALL, None)
-                    .map_err(|e| format!("Failed to activate IAudioEndpointVolume: {e}"))?;
-                endpoint
-                    .SetMasterVolumeLevelScalar(scalar, std::ptr::null())
-                    .map_err(|e| format!("Failed to set master volume: {e}"))?;
-                Ok(())
-            })();
-
-            if should_uninit {
-                CoUninitialize();
-            }
-
-            result
-        }
+        with_default_audio_endpoint(|endpoint| unsafe {
+            endpoint
+                .SetMasterVolumeLevelScalar(scalar, std::ptr::null())
+                .map_err(|e| format!("Failed to set master volume: {e}"))
+        })
     }
 
     fn shell_execute_via_explorer(
@@ -539,7 +563,10 @@ mod imp {
     pub fn is_media_playing() -> Option<bool> {
         None
     }
-    pub fn volume_mute() -> Result<(), String> {
+    pub fn set_master_mute(_muted: bool) -> Result<(), String> {
+        Err("Volume controls require Windows".to_string())
+    }
+    pub fn volume_mute() -> Result<bool, String> {
         Err("Volume controls require Windows".to_string())
     }
     pub fn volume_up_step() -> Result<(), String> {

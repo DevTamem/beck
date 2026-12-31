@@ -1063,7 +1063,7 @@ enum LocalAction<'a> {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
-    VolumeMute,
+    VolumeMute(Option<bool>),
     VolumeUp,
     VolumeDown,
     VolumeSet(u8),
@@ -1091,7 +1091,9 @@ fn match_builtin_local(normalized: &str) -> Option<LocalAction<'_>> {
         "previous" | "previous track" | "previous song" | "last song" => {
             Some(LocalAction::MediaPrev)
         }
-        "mute" | "unmute" | "on mute" | "toggle mute" => Some(LocalAction::VolumeMute),
+        "mute" => Some(LocalAction::VolumeMute(Some(true))),
+        "unmute" | "on mute" => Some(LocalAction::VolumeMute(Some(false))),
+        "toggle mute" => Some(LocalAction::VolumeMute(None)),
         "volume up" | "turn it up" | "louder" => Some(LocalAction::VolumeUp),
         "volume down" | "turn it down" | "quieter" => Some(LocalAction::VolumeDown),
         "lock" | "lock screen" | "lock computer" => Some(LocalAction::LockScreen),
@@ -1116,7 +1118,7 @@ fn builtin_detail(action: &LocalAction<'_>) -> &'static str {
         LocalAction::Date => "date",
         LocalAction::Timer(_) => "timer",
         LocalAction::MediaPlayPause | LocalAction::MediaNext | LocalAction::MediaPrev => "media",
-        LocalAction::VolumeMute
+        LocalAction::VolumeMute(_)
         | LocalAction::VolumeUp
         | LocalAction::VolumeDown
         | LocalAction::VolumeSet(_) => "volume",
@@ -1320,10 +1322,24 @@ pub fn route_transcript(
                 win32::media_prev_track()?;
                 "Previous track".to_string()
             }
-            LocalAction::VolumeMute => {
-                win32::volume_mute()?;
-                "Toggled mute".to_string()
-            }
+            LocalAction::VolumeMute(target) => match target {
+                Some(muted) => {
+                    win32::set_master_mute(muted)?;
+                    if muted {
+                        "Muted".to_string()
+                    } else {
+                        "Unmuted".to_string()
+                    }
+                }
+                None => {
+                    let muted = win32::volume_mute()?;
+                    if muted {
+                        "Muted".to_string()
+                    } else {
+                        "Unmuted".to_string()
+                    }
+                }
+            },
             LocalAction::VolumeUp => {
                 win32::volume_up_step()?;
                 "Volume up".to_string()
