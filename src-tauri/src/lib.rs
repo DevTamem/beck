@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State, WebviewWindow,
@@ -32,7 +32,6 @@ use tauri_plugin_autostart::MacosLauncher;
 #[cfg(not(debug_assertions))]
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-use tauri_plugin_opener::OpenerExt;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,44 +78,121 @@ const TRAY_ICON_ID: &str = "beck-tray";
 enum TrayIconKind {
     Idle = 0,
     Listening = 1,
-    Thinking = 2,
+    Muted = 2,
 }
 
 impl TrayIconKind {
-    fn from_status(status: &str) -> Self {
-        match status {
-            "listening" => Self::Listening,
-            "transcribing" | "thinking" | "running" => Self::Thinking,
-            _ => Self::Idle,
+    fn image(self) -> tauri::image::Image<'static> {
+        match self {
+            Self::Idle => tauri::include_image!("icons/32x32.png"),
+            Self::Listening => tauri::include_image!("icons/tray-listening.png"),
+            Self::Muted => tauri::include_image!("icons/tray-muted.png"),
         }
     }
 
-    fn image(self) -> tauri::image::Image<'static> {
+    fn tooltip(self) -> &'static str {
         match self {
-            Self::Idle | Self::Listening | Self::Thinking => {
-                tauri::include_image!("icons/32x32.png")
-            }
+            Self::Idle => "Beck — Idle",
+            Self::Listening => "Beck — Listening",
+            Self::Muted => "Beck — Muted",
         }
     }
 }
 
-fn sync_tray_icon(app: &AppHandle, status: &str) {
-    let target = TrayIconKind::from_status(status);
+struct TrayMenuHandles {
+    toggle_visibility: MenuItem<tauri::Wry>,
+    toggle_listening: MenuItem<tauri::Wry>,
+    toggle_mute: MenuItem<tauri::Wry>,
+}
+
+fn is_ui_listening(state: &BeckState) -> bool {
+    state
+        .ui
+        .lock()
+        .map(|ui| ui.status == "listening")
+        .unwrap_or(false)
+}
+
+fn is_wakeword_enabled(state: &BeckState) -> bool {
+    state
+        .wakeword_cfg
+        .lock()
+        .map(|cfg| cfg.enabled)
+        .unwrap_or(false)
+}
+
+fn is_pill_window_visible(app: &AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn compute_tray_kind(state: &BeckState) -> TrayIconKind {
+    if state.muted.load(Ordering::SeqCst) {
+        TrayIconKind::Muted
+    } else if is_ui_listening(state) {
+        TrayIconKind::Listening
+    } else {
+        TrayIconKind::Idle
+    }
+}
+
+fn refresh_muted_from_system(app: &AppHandle) -> bool {
     let state = app.state::<BeckState>();
+    if let Ok(muted) = win32::is_master_muted() {
+        state.muted.store(muted, Ordering::SeqCst);
+        muted
+    } else {
+        state.muted.load(Ordering::SeqCst)
+    }
+}
+
+fn sync_tray_state_on_main(app: &AppHandle) {
+    let state = app.state::<BeckState>();
+    let target = compute_tray_kind(&state);
+    let muted = state.muted.load(Ordering::SeqCst);
+    let wakeword_enabled = is_wakeword_enabled(&state);
+    let visible = is_pill_window_visible(app);
+
     let prev = state.tray_icon_kind.swap(target as u8, Ordering::SeqCst);
-    if prev == target as u8 {
-        return;
+    if prev != target as u8 {
+        if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
+            if let Err(err) = tray.set_icon(Some(target.image())) {
+                state.tray_icon_kind.store(prev, Ordering::SeqCst);
+                eprintln!("Failed to set tray icon to {target:?}: {err}");
+            }
+            if let Err(err) = tray.set_tooltip(Some(target.tooltip())) {
+                eprintln!("Failed to set tray tooltip to {:?}: {err}", target.tooltip());
+            }
+        } else {
+            state.tray_icon_kind.store(prev, Ordering::SeqCst);
+            eprintln!("Failed to update tray state: tray handle '{TRAY_ICON_ID}' not available");
+        }
     }
 
-    let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
-        state.tray_icon_kind.store(prev, Ordering::SeqCst);
-        eprintln!("Failed to swap tray icon: tray handle '{TRAY_ICON_ID}' not available");
-        return;
-    };
+    if let Ok(guard) = state.tray_menu.lock() {
+        if let Some(menu) = guard.as_ref() {
+            let _ = menu
+                .toggle_visibility
+                .set_text(if visible { "Hide Beck" } else { "Show Beck" });
+            let _ = menu.toggle_listening.set_text(if wakeword_enabled {
+                "Pause Listening"
+            } else {
+                "Resume Listening"
+            });
+            let _ = menu
+                .toggle_mute
+                .set_text(if muted { "Unmute" } else { "Mute" });
+        }
+    }
+}
 
-    if let Err(err) = tray.set_icon(Some(target.image())) {
-        state.tray_icon_kind.store(prev, Ordering::SeqCst);
-        eprintln!("Failed to set tray icon to {target:?}: {err}");
+fn sync_tray_state(app: &AppHandle) {
+    let app_handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        sync_tray_state_on_main(&app_handle);
+    }) {
+        eprintln!("Failed to dispatch tray state sync to main thread: {err}");
     }
 }
 
@@ -137,10 +213,12 @@ struct BeckState {
     tts_cfg: Mutex<TtsConfig>,
     timer: TimerManager,
     compact_bounds: Mutex<(f64, f64)>,
+    tray_menu: Mutex<Option<TrayMenuHandles>>,
     busy: AtomicBool,
     hovered: AtomicBool,
     cursor_ignored: AtomicBool,
     escape_registered: AtomicBool,
+    muted: AtomicBool,
     tray_icon_kind: AtomicU8,
     dismiss_gen: AtomicU64,
     run_gen: AtomicU64,
@@ -160,10 +238,12 @@ impl Default for BeckState {
             tts_cfg: Mutex::new(TtsConfig::default()),
             timer: TimerManager::default(),
             compact_bounds: Mutex::new((COMPACT_TIMER_DEFAULT_WIDTH, COMPACT_TIMER_DEFAULT_HEIGHT)),
+            tray_menu: Mutex::new(None),
             busy: AtomicBool::new(false),
             hovered: AtomicBool::new(false),
             cursor_ignored: AtomicBool::new(true),
             escape_registered: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
             tray_icon_kind: AtomicU8::new(TrayIconKind::Idle as u8),
             dismiss_gen: AtomicU64::new(0),
             run_gen: AtomicU64::new(0),
@@ -262,6 +342,8 @@ fn emit_timer_state(app: &AppHandle, payload: TimerStatePayload) {
                 let _ = window.hide();
             }
         }
+
+        sync_tray_state_on_main(&app_for_emit);
     }) {
         eprintln!("Failed to dispatch timer-state emit to main thread: {err}");
     }
@@ -404,14 +486,14 @@ fn update_and_emit(app: &AppHandle, mutate: impl FnOnce(&mut UiState)) {
             eprintln!("Failed to emit beck:state event: {emit_err}");
         }
 
-        sync_tray_icon(&app_for_emit, &payload.status);
-
         if !want_visible && !state.cursor_ignored.swap(true, Ordering::SeqCst) {
             if let Some(window) = app_for_emit.get_webview_window("main") {
                 let _ = window.set_ignore_cursor_events(true);
                 let _ = window.hide();
             }
         }
+
+        sync_tray_state_on_main(&app_for_emit);
     }) {
         eprintln!("Failed to dispatch beck:state emit to main thread: {err}");
     }
@@ -799,6 +881,9 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
         let mut started_tts = false;
         match route_result {
             Ok(outcome) => {
+                if outcome.detail == "volume" || outcome.detail == "macro" {
+                    refresh_muted_from_system(&app);
+                }
                 let target_for_tts = outcome.target.clone();
                 let output_for_tts = outcome.output.clone();
 
@@ -1020,19 +1105,124 @@ fn toggle_recording_internal(app: AppHandle) {
     });
 }
 
-fn toggle_tray_action(app: &AppHandle) {
-    let is_active = app
-        .state::<BeckState>()
-        .ui
-        .lock()
-        .map(|ui| ui.status != "idle")
-        .unwrap_or(false);
-
-    if is_active {
-        dismiss_internal(app);
+fn toggle_window_visibility(app: &AppHandle) {
+    let visible = is_pill_window_visible(app);
+    if visible {
+        let state = app.state::<BeckState>();
+        let ui_active = state
+            .ui
+            .lock()
+            .map(|ui| ui.status != "idle")
+            .unwrap_or(false);
+        if ui_active {
+            dismiss_internal(app);
+        }
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let state = app_handle.state::<BeckState>();
+            state.cursor_ignored.store(true, Ordering::SeqCst);
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.set_ignore_cursor_events(true);
+                let _ = window.hide();
+            }
+            sync_tray_state_on_main(&app_handle);
+        });
     } else {
-        toggle_recording_internal(app.clone());
+        let state = app.state::<BeckState>();
+        let ui_idle = state
+            .ui
+            .lock()
+            .map(|ui| ui.status == "idle")
+            .unwrap_or(true);
+        if ui_idle && state.timer.is_active() {
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let state = app_handle.state::<BeckState>();
+                state.cursor_ignored.store(false, Ordering::SeqCst);
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let (w, h) = state
+                        .compact_bounds
+                        .lock()
+                        .map(|b| *b)
+                        .unwrap_or((COMPACT_TIMER_DEFAULT_WIDTH, COMPACT_TIMER_DEFAULT_HEIGHT));
+                    position_pill_with_size(&window, w, h);
+                    let _ = window.set_ignore_cursor_events(false);
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                sync_tray_state_on_main(&app_handle);
+            });
+        } else {
+            toggle_recording_internal(app.clone());
+            let app_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.set_focus();
+                }
+                sync_tray_state_on_main(&app_handle);
+            });
+        }
     }
+}
+
+fn toggle_listening_action(app: &AppHandle) {
+    let state = app.state::<BeckState>();
+    let wakeword_enabled = is_wakeword_enabled(&state);
+    let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
+
+    if wakeword_enabled {
+        let next_cfg = state.wakeword_cfg.lock().ok().map(|mut cfg| {
+            cfg.enabled = false;
+            cfg.clone()
+        });
+        if let (Some(dir), Some(cfg)) = (cfg_dir, next_cfg) {
+            if let Err(err) = wakeword::save_wakeword_config(&dir, &cfg) {
+                eprintln!("Failed to save wakeword.json: {err}");
+            }
+        }
+        let app_for_stop = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app_for_stop.state::<BeckState>().wakeword.stop(false);
+        });
+        let recording_or_listening = state
+            .ui
+            .lock()
+            .map(|ui| ui.status == "listening")
+            .unwrap_or(false)
+            || state.recorder.lock().map(|r| r.is_some()).unwrap_or(false);
+        if recording_or_listening {
+            dismiss_internal(app);
+        }
+    } else {
+        let next_cfg = state.wakeword_cfg.lock().ok().map(|mut cfg| {
+            cfg.enabled = true;
+            cfg.clone()
+        });
+        if let (Some(dir), Some(cfg)) = (cfg_dir, next_cfg) {
+            if let Err(err) = wakeword::save_wakeword_config(&dir, &cfg) {
+                eprintln!("Failed to save wakeword.json: {err}");
+            }
+            start_wakeword_worker_async(app.clone(), dir, cfg);
+        }
+    }
+
+    sync_tray_state(app);
+}
+
+fn toggle_mute_action(app: &AppHandle) {
+    let current = refresh_muted_from_system(app);
+    let next_muted = !current;
+    match win32::set_master_mute(next_muted) {
+        Ok(()) => {
+            app.state::<BeckState>()
+                .muted
+                .store(next_muted, Ordering::SeqCst);
+        }
+        Err(err) => {
+            eprintln!("Failed to toggle system mute from tray: {err}");
+        }
+    }
+    sync_tray_state(app);
 }
 
 #[tauri::command]
@@ -1185,7 +1375,6 @@ pub fn run() {
             }
 
             let mut initial_wake_enabled = false;
-            let mut initial_tts_enabled = false;
             if let Ok(cfg_dir) = app.path().app_config_dir() {
                 if let Err(err) = router::ensure_default_shortcuts(&cfg_dir) {
                     eprintln!("Failed to initialize shortcuts.json: {err}");
@@ -1210,7 +1399,6 @@ pub fn run() {
                 }
 
                 let tts_cfg = tts::ensure_default_tts_config(&cfg_dir);
-                initial_tts_enabled = tts_cfg.enabled;
                 if let Ok(mut slot) = app.state::<BeckState>().tts_cfg.lock() {
                     *slot = tts_cfg.clone();
                 }
@@ -1227,204 +1415,97 @@ pub fn run() {
             }
 
             #[cfg(not(debug_assertions))]
-            let autostart_enabled = {
+            {
                 let manager = app.autolaunch();
-                let enabled = manager.is_enabled().unwrap_or(false);
-                if enabled {
+                if manager.is_enabled().unwrap_or(false) {
                     // Refresh the Registry path so any stale target\debug entry is replaced
                     // with the current release executable.
                     let _ = manager.disable();
                     if let Err(err) = manager.enable() {
                         eprintln!("[autostart] Failed to refresh startup entry: {err}");
                     }
-                    manager.is_enabled().unwrap_or(enabled)
-                } else {
-                    false
                 }
-            };
-            #[cfg(debug_assertions)]
-            let autostart_enabled = false;
+            }
 
-            let toggle_item = MenuItemBuilder::with_id("toggle", "Toggle Beck").build(app)?;
-            let open_shortcuts_item =
-                MenuItemBuilder::with_id("open_shortcuts", "Open Shortcuts").build(app)?;
-            let open_config_folder_item =
-                MenuItemBuilder::with_id("open_config_folder", "Open Config Folder").build(app)?;
-            let wakeword_item = CheckMenuItemBuilder::with_id("wakeword", "Wake Word")
-                .checked(initial_wake_enabled)
-                .build(app)?;
-            let tts_item = CheckMenuItemBuilder::with_id("tts", "Voice Replies")
-                .checked(initial_tts_enabled)
-                .build(app)?;
-            #[cfg(not(debug_assertions))]
-            let autostart_item = CheckMenuItemBuilder::with_id("autostart", "Launch at Startup")
-                .checked(autostart_enabled)
-                .build(app)?;
-            #[cfg(debug_assertions)]
-            let autostart_item = CheckMenuItemBuilder::with_id(
-                "autostart",
-                "Launch at Startup (Release Only)",
+            let initial_muted = win32::is_master_muted().unwrap_or(false);
+            let state = app.state::<BeckState>();
+            state.muted.store(initial_muted, Ordering::SeqCst);
+            let initial_tray_kind = if initial_muted {
+                TrayIconKind::Muted
+            } else {
+                TrayIconKind::Idle
+            };
+            state
+                .tray_icon_kind
+                .store(initial_tray_kind as u8, Ordering::SeqCst);
+
+            let toggle_visibility_item =
+                MenuItemBuilder::with_id("toggle_visibility", "Show Beck").build(app)?;
+            let toggle_listening_item = MenuItemBuilder::with_id(
+                "toggle_listening",
+                if initial_wake_enabled {
+                    "Pause Listening"
+                } else {
+                    "Resume Listening"
+                },
             )
-            .checked(autostart_enabled)
-            .enabled(false)
+            .build(app)?;
+            let toggle_mute_item = MenuItemBuilder::with_id(
+                "toggle_mute",
+                if initial_muted { "Unmute" } else { "Mute" },
+            )
             .build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
+
             let tray_menu = MenuBuilder::new(app)
-                .item(&toggle_item)
-                .separator()
-                .item(&open_shortcuts_item)
-                .item(&open_config_folder_item)
-                .item(&wakeword_item)
-                .item(&tts_item)
-                .item(&autostart_item)
+                .item(&toggle_visibility_item)
+                .item(&toggle_listening_item)
+                .item(&toggle_mute_item)
                 .separator()
                 .item(&quit_item)
                 .build()?;
 
-            let autostart_item_for_menu = autostart_item.clone();
-            let wakeword_item_for_menu = wakeword_item.clone();
-            let tts_item_for_menu = tts_item.clone();
+            if let Ok(mut slot) = state.tray_menu.lock() {
+                *slot = Some(TrayMenuHandles {
+                    toggle_visibility: toggle_visibility_item,
+                    toggle_listening: toggle_listening_item,
+                    toggle_mute: toggle_mute_item,
+                });
+            }
+
             let tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
-                .icon(TrayIconKind::Idle.image())
-                .tooltip("Beck")
+                .icon(initial_tray_kind.image())
+                .tooltip(initial_tray_kind.tooltip())
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
-                    "toggle" => toggle_tray_action(app),
-                    "wakeword" => {
-                        let state = app.state::<BeckState>();
-                        let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
-                        let next_cfg = state.wakeword_cfg.lock().ok().map(|mut cfg| {
-                            cfg.enabled = !cfg.enabled;
-                            cfg.clone()
-                        });
-                        if let (Some(dir), Some(cfg)) = (cfg_dir, next_cfg) {
-                            if let Err(err) = wakeword::save_wakeword_config(&dir, &cfg) {
-                                eprintln!("Failed to save wakeword.json: {err}");
-                            }
-                            let _ = wakeword_item_for_menu.set_checked(cfg.enabled);
-                            if cfg.enabled {
-                                start_wakeword_worker_async(app.clone(), dir, cfg);
-                            } else {
-                                let app_for_stop = app.clone();
-                                tauri::async_runtime::spawn_blocking(move || {
-                                    app_for_stop.state::<BeckState>().wakeword.stop(false);
-                                });
-                            }
-                        }
-                    }
-                    "tts" => {
-                        let state = app.state::<BeckState>();
-                        let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
-                        let next_cfg = state.tts_cfg.lock().ok().map(|mut cfg| {
-                            cfg.enabled = !cfg.enabled;
-                            cfg.clone()
-                        });
-                        if let (Some(dir), Some(cfg)) = (cfg_dir, next_cfg) {
-                            if let Err(err) = tts::save_tts_config(&dir, &cfg) {
-                                eprintln!("Failed to save tts.json: {err}");
-                            }
-                            let _ = tts_item_for_menu.set_checked(cfg.enabled);
-                            if cfg.enabled {
-                                start_tts_worker_async(app.clone(), dir, cfg);
-                            } else {
-                                let app_for_stop = app.clone();
-                                tauri::async_runtime::spawn_blocking(move || {
-                                    app_for_stop.state::<BeckState>().tts.shutdown(false);
-                                    set_speaking_state(&app_for_stop, false);
-                                    refresh_escape_shortcut(&app_for_stop);
-                                    schedule_wake_resume(&app_for_stop);
-                                });
-                            }
-                        }
-                    }
-                    "open_shortcuts" => {
-                        let cfg_dir = app
-                            .state::<BeckState>()
-                            .config_dir
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone());
-                        if let Some(dir) = cfg_dir {
-                            match router::ensure_default_shortcuts(&dir) {
-                                Ok(path) => {
-                                    if let Err(err) = app
-                                        .opener()
-                                        .open_path(path.to_string_lossy().to_string(), None::<&str>)
-                                    {
-                                        eprintln!("Failed to open shortcuts.json: {err}");
-                                    }
-                                }
-                                Err(err) => eprintln!("Failed to prepare shortcuts.json: {err}"),
-                            }
-                        }
-                    }
-                    "open_config_folder" => {
-                        let cfg_dir = app
-                            .state::<BeckState>()
-                            .config_dir
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone());
-                        if let Some(dir) = cfg_dir {
-                            let desktop = app.path().desktop_dir().ok();
-                            let documents = app.path().document_dir().ok();
-                            if let Err(err) = mcp::ensure_default_mcp_profiles(
-                                &dir,
-                                desktop.as_deref(),
-                                documents.as_deref(),
-                            ) {
-                                eprintln!("Failed to prepare MCP profiles: {err}");
-                            }
-                            if let Err(err) = app
-                                .opener()
-                                .open_path(dir.to_string_lossy().to_string(), None::<&str>)
-                            {
-                                eprintln!("Failed to open config folder: {err}");
-                            }
-                        }
-                    }
-                    "autostart" => {
-                        #[cfg(debug_assertions)]
-                        {
-                            eprintln!(
-                                "[autostart] Launch at Startup is only available in release builds"
-                            );
-                            let _ = autostart_item_for_menu.set_checked(false);
-                        }
-                        #[cfg(not(debug_assertions))]
-                        {
-                            let manager = app.autolaunch();
-                            let currently_enabled = manager.is_enabled().unwrap_or(false);
-                            let res = if currently_enabled {
-                                manager.disable()
-                            } else {
-                                // Clear any stale debug/moved path before registering this release binary.
-                                let _ = manager.disable();
-                                manager.enable()
-                            };
-                            if let Err(err) = res {
-                                eprintln!("[autostart] Failed to toggle Launch at Startup: {err}");
-                            }
-                            let updated = manager.is_enabled().unwrap_or(currently_enabled);
-                            let _ = autostart_item_for_menu.set_checked(updated);
-                        }
-                    }
+                    "toggle_visibility" => toggle_window_visibility(app),
+                    "toggle_listening" => toggle_listening_action(app),
+                    "toggle_mute" => toggle_mute_action(app),
                     "quit" => {
                         shutdown_worker(app);
                         app.exit(0);
                     }
                     _ => {}
                 })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
-                    } = event
-                    {
-                        toggle_tray_action(tray.app_handle());
+                    } => {
+                        toggle_window_visibility(tray.app_handle());
                     }
+                    TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: MouseButtonState::Down,
+                        ..
+                    } => {
+                        let app_handle = tray.app_handle();
+                        refresh_muted_from_system(app_handle);
+                        sync_tray_state_on_main(app_handle);
+                    }
+                    _ => {}
                 });
 
             tray_builder.build(app)?;

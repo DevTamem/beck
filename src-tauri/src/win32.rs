@@ -164,6 +164,15 @@ mod imp {
         }
     }
 
+    pub fn is_master_muted() -> Result<bool, String> {
+        with_default_audio_endpoint(|endpoint| unsafe {
+            let current = endpoint
+                .GetMute()
+                .map_err(|e| format!("Failed to query master mute state: {e}"))?;
+            Ok(current.as_bool())
+        })
+    }
+
     pub fn set_master_mute(muted: bool) -> Result<(), String> {
         with_default_audio_endpoint(|endpoint| unsafe {
             endpoint
@@ -562,6 +571,9 @@ mod imp {
     }
     pub fn is_media_playing() -> Option<bool> {
         None
+    }
+    pub fn is_master_muted() -> Result<bool, String> {
+        Err("Volume controls require Windows".to_string())
     }
     pub fn set_master_mute(_muted: bool) -> Result<(), String> {
         Err("Volume controls require Windows".to_string())
