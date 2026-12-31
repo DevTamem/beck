@@ -585,8 +585,8 @@ fn run_volume_step(level: Option<u8>, mute: Option<bool>) -> Result<(), String> 
     if let Some(lvl) = level {
         win32::set_master_volume(lvl.min(100))?;
     }
-    if mute == Some(true) {
-        win32::volume_mute()?;
+    if let Some(muted) = mute {
+        win32::set_master_mute(muted)?;
     }
     Ok(())
 }
