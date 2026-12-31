@@ -93,9 +93,9 @@ impl TrayIconKind {
 
     fn image(self) -> tauri::image::Image<'static> {
         match self {
-            Self::Idle => tauri::include_image!("icons/tray/tray-idle.png"),
-            Self::Listening => tauri::include_image!("icons/tray/tray-listening.png"),
-            Self::Thinking => tauri::include_image!("icons/tray/tray-thinking.png"),
+            Self::Idle | Self::Listening | Self::Thinking => {
+                tauri::include_image!("icons/32x32.png")
+            }
         }
     }
 }
