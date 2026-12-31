@@ -25,6 +25,21 @@
         "shadow": false,
         "visible": false,
         "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=HardwareMediaKeyHandling"
+      },
+      {
+        "label": "history",
+        "title": "Beck History",
+        "width": 380,
+        "height": 480,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "focusable": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": false,
+        "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-features=HardwareMediaKeyHandling"
       }
     ],
     "security": {

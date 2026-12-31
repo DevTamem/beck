@@ -1,4 +1,5 @@
 mod audio;
+mod history;
 mod macros;
 mod mcp;
 mod router;
@@ -11,6 +12,7 @@ use audio::{
     RecordingHandle, RecordingMonitor, MAX_RECORDING_MS, MIN_SPEECH_MS, NO_SPEECH_TIMEOUT_MS,
     SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
 };
+use history::{HistoryEntry, HistoryStore, HISTORY_UPDATED_EVENT};
 use router::WhisperWorker;
 use timer::{TimerManager, TimerStatePayload};
 use tts::{TtsConfig, TtsEventKind, TtsManager};
@@ -200,6 +202,9 @@ const ASSISTANT_WINDOW_WIDTH: f64 = 520.0;
 const ASSISTANT_WINDOW_HEIGHT: f64 = 420.0;
 const COMPACT_TIMER_DEFAULT_WIDTH: f64 = 240.0;
 const COMPACT_TIMER_DEFAULT_HEIGHT: f64 = 52.0;
+const HISTORY_WINDOW_LABEL: &str = "history";
+const HISTORY_WINDOW_WIDTH: f64 = 380.0;
+const HISTORY_WINDOW_HEIGHT: f64 = 480.0;
 
 struct BeckState {
     ui: Mutex<UiState>,
@@ -207,6 +212,7 @@ struct BeckState {
     worker: Mutex<Option<WhisperWorker>>,
     active_agy_pid: Mutex<Option<u32>>,
     config_dir: Mutex<Option<PathBuf>>,
+    history: HistoryStore,
     wakeword: WakeWordManager,
     wakeword_cfg: Mutex<WakeWordConfig>,
     tts: TtsManager,
@@ -232,6 +238,7 @@ impl Default for BeckState {
             worker: Mutex::new(None),
             active_agy_pid: Mutex::new(None),
             config_dir: Mutex::new(None),
+            history: HistoryStore::default(),
             wakeword: WakeWordManager::default(),
             wakeword_cfg: Mutex::new(WakeWordConfig::default()),
             tts: TtsManager::default(),
@@ -547,6 +554,64 @@ fn position_pill_with_size(window: &WebviewWindow, logical_w: f64, logical_h: f6
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
+fn emit_history_updated(app: &AppHandle, entries: Vec<HistoryEntry>) {
+    if let Err(err) = app.emit(HISTORY_UPDATED_EVENT, &entries) {
+        eprintln!("Failed to emit {HISTORY_UPDATED_EVENT} event: {err}");
+    }
+}
+
+fn position_history_window(window: &WebviewWindow) {
+    let monitor = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.current_monitor().ok().flatten());
+
+    let Some(monitor) = monitor else {
+        return;
+    };
+
+    let scale = monitor.scale_factor();
+    let work = monitor.work_area();
+    let phys_w = (HISTORY_WINDOW_WIDTH * scale).ceil() as u32;
+    let phys_h = (HISTORY_WINDOW_HEIGHT * scale).ceil() as u32;
+    let margin = (16.0 * scale).round() as i32;
+
+    let x = (work.position.x + work.size.width as i32 - phys_w as i32 - margin).max(work.position.x);
+    let y =
+        (work.position.y + work.size.height as i32 - phys_h as i32 - margin).max(work.position.y);
+
+    let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+fn toggle_history_window(app: &AppHandle) {
+    let app_handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let Some(window) = app_handle.get_webview_window(HISTORY_WINDOW_LABEL) else {
+            eprintln!("[history] toggle: window '{HISTORY_WINDOW_LABEL}' not found");
+            return;
+        };
+
+        if window.is_visible().unwrap_or(false) {
+            if let Err(err) = window.hide() {
+                eprintln!("[history] toggle: failed to hide window: {err}");
+            }
+        } else {
+            position_history_window(&window);
+            if let Err(err) = window.show() {
+                eprintln!("[history] toggle: failed to show window: {err}");
+                return;
+            }
+            if let Err(err) = window.set_focus() {
+                eprintln!("[history] toggle: failed to focus window: {err}");
+            }
+        }
+    }) {
+        eprintln!("[history] toggle: failed to dispatch to main thread: {err}");
+    }
+}
+
 fn take_active_recorder(app: &AppHandle, expected_session: Option<u64>) -> Option<RecordingHandle> {
     let state = app.state::<BeckState>();
     let mut guard = state.recorder.lock().ok()?;
@@ -784,6 +849,136 @@ fn prewarm_worker(app: AppHandle) {
     });
 }
 
+fn execute_transcript_for_run(
+    app: AppHandle,
+    my_run: u64,
+    transcript: String,
+    transcribe_ms: Option<u64>,
+) {
+    let cfg_dir = app
+        .state::<BeckState>()
+        .config_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let (predicted_target, predicted_detail) =
+        router::predict_target(&transcript, cfg_dir.as_deref());
+    if predicted_target == "agy" {
+        update_and_emit(&app, |ui| {
+            ui.status = "thinking".to_string();
+            ui.status_text = None;
+            ui.transcript = transcript.clone();
+            ui.transcribe_ms = transcribe_ms;
+            ui.action_ms = None;
+            ui.target = predicted_target.to_string();
+            ui.route_detail = predicted_detail.to_string();
+            ui.error = None;
+        });
+    } else if let Ok(mut ui) = app.state::<BeckState>().ui.lock() {
+        ui.transcript = transcript.clone();
+        ui.transcribe_ms = transcribe_ms;
+    }
+
+    let route_result = {
+        let state = app.state::<BeckState>();
+        router::route_transcript(
+            &transcript,
+            &state.active_agy_pid,
+            cfg_dir.as_deref(),
+            &state.timer,
+        )
+    };
+
+    if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
+        return;
+    }
+
+    let mut started_tts = false;
+    match route_result {
+        Ok(outcome) => {
+            if !(outcome.target == "local" && outcome.detail == "ignored") {
+                let route = history::classify_route(&outcome.target, &outcome.detail);
+                let entries = app.state::<BeckState>().history.record(
+                    &transcript,
+                    route,
+                    "ok",
+                    Some(&outcome.output),
+                );
+                emit_history_updated(&app, entries);
+            }
+
+            if outcome.detail == "volume" || outcome.detail == "macro" {
+                refresh_muted_from_system(&app);
+            }
+            let target_for_tts = outcome.target.clone();
+            let output_for_tts = outcome.output.clone();
+
+            update_and_emit(&app, |ui| {
+                ui.status = "result".to_string();
+                ui.status_text = None;
+                ui.target = outcome.target;
+                ui.route_detail = outcome.detail;
+                ui.output = outcome.output;
+                ui.action_ms = Some(outcome.elapsed_ms as u64);
+                ui.error = None;
+            });
+
+            let tts_cfg = app
+                .state::<BeckState>()
+                .tts_cfg
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or_default();
+
+            let should_speak =
+                tts_cfg.enabled && (target_for_tts != "local" || tts_cfg.speak_local_actions);
+            if !tts_cfg.enabled {
+                eprintln!("[tts] skipped speak: disabled in tts.json");
+            } else if !should_speak {
+                eprintln!(
+                    "[tts] skipped speak: target='{target_for_tts}' with speak_local_actions=false"
+                );
+            } else {
+                let spoken = tts::sanitize_for_speech(&output_for_tts, tts_cfg.max_chars);
+                if spoken.is_empty() {
+                    eprintln!(
+                        "[tts] skipped speak: sanitize_for_speech returned empty string (raw_chars={})",
+                        output_for_tts.chars().count()
+                    );
+                } else if app
+                    .state::<BeckState>()
+                    .tts
+                    .speak(&spoken, &tts_cfg.voice, tts_cfg.speed)
+                {
+                    started_tts = true;
+                    refresh_escape_shortcut(&app);
+                }
+            }
+        }
+        Err(err) => {
+            let route = history::classify_route(predicted_target, predicted_detail);
+            let entries = app
+                .state::<BeckState>()
+                .history
+                .record(&transcript, route, "error", Some(&err));
+            emit_history_updated(&app, entries);
+
+            update_and_emit(&app, |ui| {
+                ui.status = "error".to_string();
+                ui.status_text = None;
+                ui.error = Some(err);
+            });
+        }
+    }
+
+    if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
+        app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
+        if !started_tts {
+            schedule_wake_resume(&app);
+        }
+    }
+}
+
 fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
     let state = app.state::<BeckState>();
     state.busy.store(true, Ordering::SeqCst);
@@ -838,112 +1033,11 @@ fn finish_recording_and_transcribe(app: AppHandle, handle: RecordingHandle) {
             }
         };
 
-        let cfg_dir = app
-            .state::<BeckState>()
-            .config_dir
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
-        let (predicted_target, predicted_detail) =
-            router::predict_target(&transcript, cfg_dir.as_deref());
-        if predicted_target == "agy" {
-            update_and_emit(&app, |ui| {
-                ui.status = "thinking".to_string();
-                ui.status_text = None;
-                ui.worker_ready = true;
-                ui.transcript = transcript.clone();
-                ui.transcribe_ms = Some(transcribe_ms as u64);
-                ui.action_ms = None;
-                ui.target = predicted_target.to_string();
-                ui.route_detail = predicted_detail.to_string();
-                ui.error = None;
-            });
-        } else if let Ok(mut ui) = app.state::<BeckState>().ui.lock() {
+        if let Ok(mut ui) = app.state::<BeckState>().ui.lock() {
             ui.worker_ready = true;
-            ui.transcript = transcript.clone();
-            ui.transcribe_ms = Some(transcribe_ms as u64);
         }
 
-        let route_result = {
-            let state = app.state::<BeckState>();
-            router::route_transcript(
-                &transcript,
-                &state.active_agy_pid,
-                cfg_dir.as_deref(),
-                &state.timer,
-            )
-        };
-
-        if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
-            return;
-        }
-
-        let mut started_tts = false;
-        match route_result {
-            Ok(outcome) => {
-                if outcome.detail == "volume" || outcome.detail == "macro" {
-                    refresh_muted_from_system(&app);
-                }
-                let target_for_tts = outcome.target.clone();
-                let output_for_tts = outcome.output.clone();
-
-                update_and_emit(&app, |ui| {
-                    ui.status = "result".to_string();
-                    ui.status_text = None;
-                    ui.target = outcome.target;
-                    ui.route_detail = outcome.detail;
-                    ui.output = outcome.output;
-                    ui.action_ms = Some(outcome.elapsed_ms as u64);
-                    ui.error = None;
-                });
-
-                let tts_cfg = app
-                    .state::<BeckState>()
-                    .tts_cfg
-                    .lock()
-                    .map(|c| c.clone())
-                    .unwrap_or_default();
-
-                let should_speak =
-                    tts_cfg.enabled && (target_for_tts != "local" || tts_cfg.speak_local_actions);
-                if !tts_cfg.enabled {
-                    eprintln!("[tts] skipped speak: disabled in tts.json");
-                } else if !should_speak {
-                    eprintln!(
-                        "[tts] skipped speak: target='{target_for_tts}' with speak_local_actions=false"
-                    );
-                } else {
-                    let spoken = tts::sanitize_for_speech(&output_for_tts, tts_cfg.max_chars);
-                    if spoken.is_empty() {
-                        eprintln!(
-                            "[tts] skipped speak: sanitize_for_speech returned empty string (raw_chars={})",
-                            output_for_tts.chars().count()
-                        );
-                    } else if app
-                        .state::<BeckState>()
-                        .tts
-                        .speak(&spoken, &tts_cfg.voice, tts_cfg.speed)
-                    {
-                        started_tts = true;
-                        refresh_escape_shortcut(&app);
-                    }
-                }
-            }
-            Err(err) => {
-                update_and_emit(&app, |ui| {
-                    ui.status = "error".to_string();
-                    ui.status_text = None;
-                    ui.error = Some(err);
-                });
-            }
-        }
-
-        if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
-            app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
-            if !started_tts {
-                schedule_wake_resume(&app);
-            }
-        }
+        execute_transcript_for_run(app, my_run, transcript, Some(transcribe_ms as u64));
     });
 }
 
@@ -1226,6 +1320,66 @@ fn toggle_mute_action(app: &AppHandle) {
 }
 
 #[tauri::command]
+fn get_history(state: State<'_, BeckState>) -> Vec<HistoryEntry> {
+    state.history.list()
+}
+
+#[tauri::command]
+fn clear_history(app: AppHandle) {
+    let entries = app.state::<BeckState>().history.clear();
+    emit_history_updated(&app, entries);
+}
+
+#[tauri::command]
+fn hide_history_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window(HISTORY_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
+}
+
+#[tauri::command]
+fn rerun_command(app: AppHandle, id: u64) -> Result<(), String> {
+    let transcript = app
+        .state::<BeckState>()
+        .history
+        .find_transcript(id)
+        .ok_or_else(|| format!("History entry #{id} not found"))?;
+
+    let state = app.state::<BeckState>();
+    if state.busy.load(Ordering::SeqCst) {
+        return Err("Beck is currently busy".to_string());
+    }
+
+    if let Some(handle) = take_active_recorder(&app, None) {
+        handle.stop_and_discard();
+    }
+    state.tts.stop_speaking();
+    state.wakeword.cancel_pending_resume();
+    state.busy.store(true, Ordering::SeqCst);
+    let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+    update_and_emit(&app, |ui| {
+        ui.status = "running".to_string();
+        ui.status_text = Some("Re-running…".to_string());
+        ui.transcript = transcript.clone();
+        ui.output.clear();
+        ui.target.clear();
+        ui.route_detail.clear();
+        ui.transcribe_ms = None;
+        ui.action_ms = None;
+        ui.error = None;
+        ui.speaking = false;
+    });
+
+    let app_for_run = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_transcript_for_run(app_for_run, my_run, transcript, None);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
 fn get_state(state: State<'_, BeckState>) -> UiState {
     state.ui.lock().map(|ui| ui.clone()).unwrap_or_default()
 }
@@ -1357,7 +1511,18 @@ pub fn run() {
         )
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() == HISTORY_WINDOW_LABEL {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Focused(false) => {
+                        let _ = window.hide();
+                    }
+                    _ => {}
+                }
+            } else if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 dismiss_internal(window.app_handle());
             }
@@ -1374,6 +1539,12 @@ pub fn run() {
                 let _ = window.set_ignore_cursor_events(true);
             }
 
+            if let Some(window) = app.get_webview_window(HISTORY_WINDOW_LABEL) {
+                position_history_window(&window);
+            } else {
+                eprintln!("[history] setup: pre-configured window '{HISTORY_WINDOW_LABEL}' not found");
+            }
+
             let mut initial_wake_enabled = false;
             if let Ok(cfg_dir) = app.path().app_config_dir() {
                 if let Err(err) = router::ensure_default_shortcuts(&cfg_dir) {
@@ -1382,6 +1553,7 @@ pub fn run() {
                 if let Err(err) = macros::ensure_default_macros(&cfg_dir) {
                     eprintln!("[macros] Failed to initialize macros.json: {err}");
                 }
+                app.state::<BeckState>().history.load(&cfg_dir);
                 let desktop = app.path().desktop_dir().ok();
                 let documents = app.path().document_dir().ok();
                 if let Err(err) = mcp::ensure_default_mcp_profiles(
@@ -1455,12 +1627,14 @@ pub fn run() {
                 if initial_muted { "Unmute" } else { "Mute" },
             )
             .build(app)?;
+            let history_item = MenuItemBuilder::with_id("history", "History").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
 
             let tray_menu = MenuBuilder::new(app)
                 .item(&toggle_visibility_item)
                 .item(&toggle_listening_item)
                 .item(&toggle_mute_item)
+                .item(&history_item)
                 .separator()
                 .item(&quit_item)
                 .build()?;
@@ -1482,6 +1656,7 @@ pub fn run() {
                     "toggle_visibility" => toggle_window_visibility(app),
                     "toggle_listening" => toggle_listening_action(app),
                     "toggle_mute" => toggle_mute_action(app),
+                    "history" => toggle_history_window(app),
                     "quit" => {
                         shutdown_worker(app);
                         app.exit(0);
@@ -1547,7 +1722,11 @@ pub fn run() {
             pause_timer,
             resume_timer,
             cancel_timer,
-            set_pill_bounds
+            set_pill_bounds,
+            get_history,
+            clear_history,
+            rerun_command,
+            hide_history_window
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
