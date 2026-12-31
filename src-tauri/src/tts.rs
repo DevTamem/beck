@@ -158,6 +158,7 @@ pub fn ensure_default_tts_config(config_dir: &Path) -> TtsConfig {
     }
 }
 
+#[allow(dead_code)]
 pub fn save_tts_config(config_dir: &Path, cfg: &TtsConfig) -> Result<(), String> {
     fs::create_dir_all(config_dir)
         .map_err(|e| format!("Failed to create config directory: {e}"))?;
