@@ -13,4 +13,4 @@
 - [ ] `~/.gemini` is not read or modified
 - [ ] `filesystem` and `fetch` MCP profiles remain strictly isolated (`stdio` only)
 - [ ] No `dangerouslySetInnerHTML` / `rehype-raw` added
-- [ ] No runtime configs (`shortcuts.json`, `macros.json`, `mcp*.json`, `wakeword.json`, `tts.json`), personal paths, secrets, or model binaries staged
+- [ ] No runtime configs (`shortcuts.json`, `macros.json`, `mcp*.json`, `wakeword.json`, `tts.json`, `history.json`), personal paths, secrets, or model binaries staged

@@ -16,8 +16,8 @@ Persistent local faster-whisper worker (uv + Python 3.12, base.en int8 CPU)
   ▼
 Rust local router (src-tauri/src/router.rs)
   ├── local:*        -> 0-token Win32 & local actions (apps, allowlisted kill, media,
-  │                     volume, time/date, countdown timer, workspace macros,
-  │                     Google search, lock/Modern Standby sleep)
+  │                     volume & Core Audio mute/unmute, time/date, countdown timer,
+  │                     workspace macros, Google search, lock/Modern Standby sleep)
   ├── LOCAL:BLOCKED  -> refuses non-allowlisted voice kills or combined web + files prompts
   └── Antigravity CLI fallback -> non-interactive `agy -p "<prompt>" --mode auto`
                         ├── agy       (no MCP servers)
@@ -67,6 +67,7 @@ On first launch, Beck creates its user-editable configs inside `%APPDATA%\com.de
 | `mcp-web.json` | `stdio` MCP profile (`mcp-server-fetch` via `uvx --python 3.12`) for webpage fetching/summarization. |
 | `wakeword.json` | Local `openWakeWord` (ONNX) settings. Defaults to `"enabled": false`, `"model": "hey_jarvis"`, `"threshold": 0.5`, `"cooldown_ms": 2000`, `"custom_model_path": null`. |
 | `tts.json` | Local `kokoro-onnx` TTS settings. Defaults to `"enabled": true`, `"voice": "af_heart"`, `"speed": 1.0`, `"max_chars": 450`, `"speak_local_actions": false`. |
+| `history.json` | Persistent 50-entry command history ring buffer (newest first), updated automatically on command execution and clearable from the History window. |
 
 Minimal `%APPDATA%\com.devtamem.beck\macros.json` example:
 
@@ -128,16 +129,23 @@ Beck never reads or modifies `~/.gemini`. If you want the Antigravity CLI (`agy`
 
 > **Security warning:** Do **not** run Beck with `--dangerously-skip-permissions` and do **not** allow wildcard `mcp(filesystem/*)` (which would grant write/delete tools).
 
-## System Tray Controls
+## System Tray, History & Settings
 
-Right-click the **Beck** tray icon:
+Beck uses a custom red transparent app and system tray icon with three dynamic tray states and tooltips:
 
-- **Toggle Beck** — start listening or dismiss the floating pill (same as left-clicking the tray icon)
-- **Open Shortcuts** — opens `%APPDATA%\com.devtamem.beck\shortcuts.json`
-- **Open Config Folder** — opens `%APPDATA%\com.devtamem.beck`
-- **Wake Word** — toggles local `openWakeWord` detection on/off and persists `wakeword.json`
-- **Voice Replies** — toggles local `kokoro-onnx` TTS voice replies on/off and persists `tts.json`
-- **Launch at Startup** — toggles Windows startup via `tauri-plugin-autostart` (release builds only; disabled in debug builds)
+- **`Beck — Idle`** — standard red icon (standby, including when wake-word is armed)
+- **`Beck — Listening`** — emerald-green indicator dot while actively recording
+- **`Beck — Muted`** — grayed-out icon with a diagonal slash when Windows master audio is muted (via Core Audio `IAudioEndpointVolume`)
+
+**Left-click** the tray icon to toggle the floating Beck pill. **Right-click** for the context menu:
+
+- **Show Beck / Hide Beck** — toggles main pill visibility
+- **Pause Listening / Resume Listening** — toggles background `openWakeWord` listening (persisted to `wakeword.json`)
+- **Mute / Unmute** — toggles Windows master audio via `IAudioEndpointVolume` and updates the tray state
+- **History** — opens the dedicated monochrome **History** window (`380×480`) showing the last 50 executed commands (newest first) from `history.json` with live updates, per-row **Copy** and **Re-run**, **Clear**, and `Esc`/blur hide
+- **Settings** — opens the dedicated monochrome **Settings** window (`420×520`, hides on `Esc`, `×`, or tray toggle) with two tabs:
+  - **General:** Wake Word toggle, Kokoro TTS enabled / voice / speed (`0.5×–2.0×`) / `Speak local actions` (persisted to `tts.json`), and **Launch at Startup** (release builds only)
+  - **Macros:** read-only list of configured macros with triggers, step summaries, per-macro **Run**, **Refresh**, **Edit File** (`macros.json`), and **Folder** (`%APPDATA%\com.devtamem.beck`)
 - **Quit** — cleanly stops the timer thread, Whisper worker, wake-word worker, TTS worker, and any active `agy` child process tree before exiting
 
 ## Roadmap

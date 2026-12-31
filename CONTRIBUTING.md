@@ -13,7 +13,7 @@ Thanks for helping improve Beck!
    - `feat/<short-name>` for features
    - `fix/<short-name>` for bug fixes
    - `refactor/<short-name>` or `chore/<short-name>` for maintenance
-2. Keep commits focused and avoid committing runtime config files (`shortcuts.json`, `macros.json`, `mcp*.json`, `wakeword.json`, `tts.json`), `.env*`, or model binaries (`*.onnx`, `*.bin`).
+2. Keep commits focused and avoid committing runtime config files (`shortcuts.json`, `macros.json`, `mcp*.json`, `wakeword.json`, `tts.json`, `history.json`), `.env*`, or model binaries (`*.onnx`, `*.bin`).
 
 ## Required Build Checks
 
@@ -21,7 +21,7 @@ Before opening a PR, verify all checks pass cleanly on Windows:
 
 ```powershell
 npm run build
-cargo check --manifest-path src-tauri/Cargo.toml
+cargo check --manifest-path src-tauri/Cargo.toml --all-targets
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
@@ -41,4 +41,4 @@ PRs must preserve these invariants:
 - **Keep `mcp-files.json` and `mcp-web.json` strictly separate** (`stdio` transport only) and never attach both `filesystem` and `fetch` to the same Antigravity CLI (`agy`) invocation.
 - **Never log raw transcripts** or write continuous wake-word audio to disk.
 - **Never use `dangerouslySetInnerHTML` or `rehype-raw`** when rendering Antigravity CLI (`agy`) output.
-- **Keep the pill non-focusable** (`focusable: false`, `WS_EX_NOACTIVATE`, `SWP_NOACTIVATE` for bounds updates, no `window.set_focus()` calls, no synchronous `UpdateWindow`).
+- **Keep the main pill non-focusable** (`focusable: false`, `WS_EX_NOACTIVATE`, `SWP_NOACTIVATE` for bounds updates, no `window.set_focus()` calls, no synchronous `UpdateWindow`). Secondary tray windows (`history`, `settings`) are focusable and must share `main`'s exact `additionalBrowserArgs` in `src-tauri/tauri.conf.json` so WebView2 shares one environment cleanly on Windows.
