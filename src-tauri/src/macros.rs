@@ -1,5 +1,5 @@
 use crate::win32;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -160,6 +160,114 @@ impl MacroExecutionReport {
                 "Launched {macro_name} ({}/{} steps · {failed} failed)",
                 self.succeeded, self.total
             )
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroStepView {
+    pub kind: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroView {
+    pub name: String,
+    pub triggers: Vec<String>,
+    pub steps: Vec<MacroStepView>,
+}
+
+impl MacroStep {
+    pub fn to_view(&self) -> MacroStepView {
+        match self {
+            MacroStep::App { path, .. } => {
+                let label = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(path);
+                MacroStepView {
+                    kind: "app".to_string(),
+                    summary: label.to_string(),
+                }
+            }
+            MacroStep::Url { url } => MacroStepView {
+                kind: "url".to_string(),
+                summary: url.clone(),
+            },
+            MacroStep::Folder { path } => MacroStepView {
+                kind: "folder".to_string(),
+                summary: path.clone(),
+            },
+            MacroStep::Delay { ms } => MacroStepView {
+                kind: "delay".to_string(),
+                summary: format!("{}ms", (*ms).min(MAX_DELAY_MS)),
+            },
+            MacroStep::Volume { level, mute } => {
+                let mut parts = Vec::new();
+                if let Some(lvl) = level {
+                    parts.push(format!("{}%", (*lvl).min(100)));
+                }
+                if let Some(m) = mute {
+                    parts.push(if *m { "mute" } else { "unmute" }.to_string());
+                }
+                MacroStepView {
+                    kind: "volume".to_string(),
+                    summary: if parts.is_empty() {
+                        "volume".to_string()
+                    } else {
+                        parts.join(", ")
+                    },
+                }
+            }
+            MacroStep::MediaKey {
+                key,
+                only_if_paused,
+            } => {
+                let summary = if *only_if_paused {
+                    format!("{key} (if paused)")
+                } else {
+                    key.clone()
+                };
+                MacroStepView {
+                    kind: "media".to_string(),
+                    summary,
+                }
+            }
+            MacroStep::Kill { process, force } => {
+                let summary = if *force {
+                    format!("{process} (force)")
+                } else {
+                    process.clone()
+                };
+                MacroStepView {
+                    kind: "kill".to_string(),
+                    summary,
+                }
+            }
+            MacroStep::System { action } => {
+                let label = match action {
+                    SystemAction::Lock => "lock",
+                    SystemAction::Sleep => "sleep",
+                    SystemAction::DisplayOff => "display off",
+                };
+                MacroStepView {
+                    kind: "system".to_string(),
+                    summary: label.to_string(),
+                }
+            }
+        }
+    }
+}
+
+impl MacroDef {
+    pub fn to_view(&self) -> MacroView {
+        MacroView {
+            name: self.name.clone(),
+            triggers: self.triggers.clone(),
+            steps: self.steps.iter().map(MacroStep::to_view).collect(),
         }
     }
 }
