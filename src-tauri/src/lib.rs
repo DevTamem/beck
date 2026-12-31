@@ -34,6 +34,7 @@ use tauri_plugin_autostart::MacosLauncher;
 #[cfg(not(debug_assertions))]
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +206,29 @@ const COMPACT_TIMER_DEFAULT_HEIGHT: f64 = 52.0;
 const HISTORY_WINDOW_LABEL: &str = "history";
 const HISTORY_WINDOW_WIDTH: f64 = 380.0;
 const HISTORY_WINDOW_HEIGHT: f64 = 480.0;
+const SETTINGS_WINDOW_LABEL: &str = "settings";
+const SETTINGS_WINDOW_WIDTH: f64 = 420.0;
+const SETTINGS_WINDOW_HEIGHT: f64 = 520.0;
+const SETTINGS_UPDATED_EVENT: &str = "beck:settings-updated";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPayload {
+    pub wakeword_enabled: bool,
+    pub tts_enabled: bool,
+    pub tts_voice: String,
+    pub tts_speed: f32,
+    pub tts_speak_local_actions: bool,
+    pub autostart_available: bool,
+    pub autostart_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacrosPayload {
+    pub path: String,
+    pub macros: Vec<macros::MacroView>,
+}
 
 struct BeckState {
     ui: Mutex<UiState>,
@@ -560,7 +584,7 @@ fn emit_history_updated(app: &AppHandle, entries: Vec<HistoryEntry>) {
     }
 }
 
-fn position_history_window(window: &WebviewWindow) {
+fn position_bottom_right_window(window: &WebviewWindow, logical_w: f64, logical_h: f64) {
     let monitor = window
         .primary_monitor()
         .ok()
@@ -573,8 +597,8 @@ fn position_history_window(window: &WebviewWindow) {
 
     let scale = monitor.scale_factor();
     let work = monitor.work_area();
-    let phys_w = (HISTORY_WINDOW_WIDTH * scale).ceil() as u32;
-    let phys_h = (HISTORY_WINDOW_HEIGHT * scale).ceil() as u32;
+    let phys_w = (logical_w * scale).ceil() as u32;
+    let phys_h = (logical_h * scale).ceil() as u32;
     let margin = (16.0 * scale).round() as i32;
 
     let x = (work.position.x + work.size.width as i32 - phys_w as i32 - margin).max(work.position.x);
@@ -583,6 +607,76 @@ fn position_history_window(window: &WebviewWindow) {
 
     let _ = window.set_size(PhysicalSize::new(phys_w, phys_h));
     let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+fn position_history_window(window: &WebviewWindow) {
+    position_bottom_right_window(window, HISTORY_WINDOW_WIDTH, HISTORY_WINDOW_HEIGHT);
+}
+
+fn position_settings_window(window: &WebviewWindow) {
+    position_bottom_right_window(window, SETTINGS_WINDOW_WIDTH, SETTINGS_WINDOW_HEIGHT);
+}
+
+fn toggle_settings_window(app: &AppHandle) {
+    let app_handle = app.clone();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let Some(window) = app_handle.get_webview_window(SETTINGS_WINDOW_LABEL) else {
+            eprintln!("[settings] toggle: window '{SETTINGS_WINDOW_LABEL}' not found");
+            return;
+        };
+
+        if window.is_visible().unwrap_or(false) {
+            if let Err(err) = window.hide() {
+                eprintln!("[settings] toggle: failed to hide window: {err}");
+            }
+        } else {
+            position_settings_window(&window);
+            if let Err(err) = window.show() {
+                eprintln!("[settings] toggle: failed to show window: {err}");
+                return;
+            }
+            if let Err(err) = window.set_focus() {
+                eprintln!("[settings] toggle: failed to focus window: {err}");
+            }
+        }
+    }) {
+        eprintln!("[settings] toggle: failed to dispatch to main thread: {err}");
+    }
+}
+
+fn build_settings_payload(app: &AppHandle) -> SettingsPayload {
+    let state = app.state::<BeckState>();
+    let wakeword_enabled = is_wakeword_enabled(&state);
+    let tts_cfg = state
+        .tts_cfg
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+
+    #[cfg(not(debug_assertions))]
+    let (autostart_available, autostart_enabled) = (
+        true,
+        app.autolaunch().is_enabled().unwrap_or(false),
+    );
+    #[cfg(debug_assertions)]
+    let (autostart_available, autostart_enabled) = (false, false);
+
+    SettingsPayload {
+        wakeword_enabled,
+        tts_enabled: tts_cfg.enabled,
+        tts_voice: tts_cfg.voice,
+        tts_speed: tts_cfg.speed,
+        tts_speak_local_actions: tts_cfg.speak_local_actions,
+        autostart_available,
+        autostart_enabled,
+    }
+}
+
+fn emit_settings_updated(app: &AppHandle) {
+    let payload = build_settings_payload(app);
+    if let Err(err) = app.emit(SETTINGS_UPDATED_EVENT, &payload) {
+        eprintln!("[settings] Failed to emit {SETTINGS_UPDATED_EVENT} event: {err}");
+    }
 }
 
 fn toggle_history_window(app: &AppHandle) {
@@ -1301,6 +1395,7 @@ fn toggle_listening_action(app: &AppHandle) {
     }
 
     sync_tray_state(app);
+    emit_settings_updated(app);
 }
 
 fn toggle_mute_action(app: &AppHandle) {
@@ -1317,6 +1412,234 @@ fn toggle_mute_action(app: &AppHandle) {
         }
     }
     sync_tray_state(app);
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> SettingsPayload {
+    build_settings_payload(&app)
+}
+
+#[tauri::command]
+fn update_wakeword_enabled(app: AppHandle, enabled: bool) -> Result<SettingsPayload, String> {
+    let state = app.state::<BeckState>();
+    let cfg_dir = state
+        .config_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Config directory not initialized".to_string())?;
+
+    let next_cfg = state
+        .wakeword_cfg
+        .lock()
+        .map_err(|_| "Failed to lock wakeword config".to_string())
+        .map(|mut cfg| {
+            cfg.enabled = enabled;
+            cfg.clone()
+        })?;
+
+    wakeword::save_wakeword_config(&cfg_dir, &next_cfg)?;
+
+    if enabled {
+        start_wakeword_worker_async(app.clone(), cfg_dir, next_cfg);
+    } else {
+        let app_for_stop = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app_for_stop.state::<BeckState>().wakeword.stop(false);
+        });
+        let recording_or_listening = state
+            .ui
+            .lock()
+            .map(|ui| ui.status == "listening")
+            .unwrap_or(false)
+            || state.recorder.lock().map(|r| r.is_some()).unwrap_or(false);
+        if recording_or_listening {
+            dismiss_internal(&app);
+        }
+    }
+
+    sync_tray_state(&app);
+    emit_settings_updated(&app);
+    Ok(build_settings_payload(&app))
+}
+
+#[tauri::command]
+fn update_tts_settings(
+    app: AppHandle,
+    enabled: bool,
+    voice: String,
+    speed: f32,
+    speak_local_actions: bool,
+) -> Result<SettingsPayload, String> {
+    let state = app.state::<BeckState>();
+    let cfg_dir = state
+        .config_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Config directory not initialized".to_string())?;
+
+    let (was_enabled, next_cfg) = state
+        .tts_cfg
+        .lock()
+        .map_err(|_| "Failed to lock TTS config".to_string())
+        .map(|mut cfg| {
+            let prev = cfg.enabled;
+            let sanitized = tts::sanitize_config(TtsConfig {
+                enabled,
+                voice,
+                speed,
+                max_chars: cfg.max_chars,
+                speak_local_actions,
+            });
+            *cfg = sanitized.clone();
+            (prev, sanitized)
+        })?;
+
+    tts::save_tts_config(&cfg_dir, &next_cfg)?;
+
+    if next_cfg.enabled && !was_enabled {
+        start_tts_worker_async(app.clone(), cfg_dir, next_cfg);
+    } else if !next_cfg.enabled && was_enabled {
+        let app_for_stop = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            app_for_stop.state::<BeckState>().tts.shutdown(false);
+            set_speaking_state(&app_for_stop, false);
+            refresh_escape_shortcut(&app_for_stop);
+            schedule_wake_resume(&app_for_stop);
+        });
+    }
+
+    emit_settings_updated(&app);
+    Ok(build_settings_payload(&app))
+}
+
+#[tauri::command]
+fn update_autostart_enabled(app: AppHandle, enabled: bool) -> Result<SettingsPayload, String> {
+    #[cfg(debug_assertions)]
+    {
+        let _ = (app, enabled);
+        Err("Launch at Startup is only available in release builds".to_string())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let manager = app.autolaunch();
+        if enabled {
+            let _ = manager.disable();
+            manager
+                .enable()
+                .map_err(|e| format!("Failed to enable Launch at Startup: {e}"))?;
+        } else {
+            manager
+                .disable()
+                .map_err(|e| format!("Failed to disable Launch at Startup: {e}"))?;
+        }
+        emit_settings_updated(&app);
+        Ok(build_settings_payload(&app))
+    }
+}
+
+#[tauri::command]
+fn get_macros(app: AppHandle) -> MacrosPayload {
+    let cfg_dir = app
+        .state::<BeckState>()
+        .config_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let path = cfg_dir
+        .as_deref()
+        .map(|d| macros::macros_file_path(d).to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cfg = macros::load_macros(cfg_dir.as_deref());
+    let list = cfg.macros.iter().map(macros::MacroDef::to_view).collect();
+    MacrosPayload { path, macros: list }
+}
+
+#[tauri::command]
+fn open_macros_file(app: AppHandle) -> Result<(), String> {
+    let cfg_dir = app
+        .state::<BeckState>()
+        .config_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Config directory not initialized".to_string())?;
+    let path = macros::ensure_default_macros(&cfg_dir)?;
+    app.opener()
+        .open_path(path.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("Failed to open macros.json: {e}"))
+}
+
+#[tauri::command]
+fn open_config_folder(app: AppHandle) -> Result<(), String> {
+    let cfg_dir = app
+        .state::<BeckState>()
+        .config_dir
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "Config directory not initialized".to_string())?;
+    app.opener()
+        .open_path(cfg_dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("Failed to open config folder: {e}"))
+}
+
+#[tauri::command]
+fn run_macro_by_name(app: AppHandle, name: String) -> Result<(), String> {
+    let state = app.state::<BeckState>();
+    let cfg_dir = state.config_dir.lock().ok().and_then(|g| g.clone());
+    let cfg = macros::load_macros(cfg_dir.as_deref());
+    let macro_def = cfg
+        .macros
+        .into_iter()
+        .find(|m| m.name.eq_ignore_ascii_case(name.trim()))
+        .ok_or_else(|| format!("Macro '{name}' not found"))?;
+
+    let transcript = macro_def
+        .triggers
+        .first()
+        .cloned()
+        .unwrap_or_else(|| macro_def.name.clone());
+
+    if state.busy.load(Ordering::SeqCst) {
+        return Err("Beck is currently busy".to_string());
+    }
+
+    if let Some(handle) = take_active_recorder(&app, None) {
+        handle.stop_and_discard();
+    }
+    state.tts.stop_speaking();
+    state.wakeword.cancel_pending_resume();
+    state.busy.store(true, Ordering::SeqCst);
+    let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
+
+    update_and_emit(&app, |ui| {
+        ui.status = "running".to_string();
+        ui.status_text = Some(format!("Running {}…", macro_def.name));
+        ui.transcript = transcript.clone();
+        ui.output.clear();
+        ui.target = "local".to_string();
+        ui.route_detail = "macro".to_string();
+        ui.transcribe_ms = None;
+        ui.action_ms = None;
+        ui.error = None;
+        ui.speaking = false;
+    });
+
+    let app_for_run = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_transcript_for_run(app_for_run, my_run, transcript, None);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_settings_window(app: AppHandle) {
+    if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+        let _ = window.hide();
+    }
 }
 
 #[tauri::command]
@@ -1522,6 +1845,11 @@ pub fn run() {
                     }
                     _ => {}
                 }
+            } else if window.label() == SETTINGS_WINDOW_LABEL {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             } else if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 dismiss_internal(window.app_handle());
@@ -1543,6 +1871,12 @@ pub fn run() {
                 position_history_window(&window);
             } else {
                 eprintln!("[history] setup: pre-configured window '{HISTORY_WINDOW_LABEL}' not found");
+            }
+
+            if let Some(window) = app.get_webview_window(SETTINGS_WINDOW_LABEL) {
+                position_settings_window(&window);
+            } else {
+                eprintln!("[settings] setup: pre-configured window '{SETTINGS_WINDOW_LABEL}' not found");
             }
 
             let mut initial_wake_enabled = false;
@@ -1628,6 +1962,7 @@ pub fn run() {
             )
             .build(app)?;
             let history_item = MenuItemBuilder::with_id("history", "History").build(app)?;
+            let settings_item = MenuItemBuilder::with_id("settings", "Settings").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit").build(app)?;
 
             let tray_menu = MenuBuilder::new(app)
@@ -1635,6 +1970,7 @@ pub fn run() {
                 .item(&toggle_listening_item)
                 .item(&toggle_mute_item)
                 .item(&history_item)
+                .item(&settings_item)
                 .separator()
                 .item(&quit_item)
                 .build()?;
@@ -1657,6 +1993,7 @@ pub fn run() {
                     "toggle_listening" => toggle_listening_action(app),
                     "toggle_mute" => toggle_mute_action(app),
                     "history" => toggle_history_window(app),
+                    "settings" => toggle_settings_window(app),
                     "quit" => {
                         shutdown_worker(app);
                         app.exit(0);
@@ -1726,7 +2063,16 @@ pub fn run() {
             get_history,
             clear_history,
             rerun_command,
-            hide_history_window
+            hide_history_window,
+            get_settings,
+            update_wakeword_enabled,
+            update_tts_settings,
+            update_autostart_enabled,
+            get_macros,
+            open_macros_file,
+            open_config_folder,
+            run_macro_by_name,
+            hide_settings_window
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

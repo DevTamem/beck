@@ -99,7 +99,7 @@ pub fn tts_config_path(config_dir: &Path) -> PathBuf {
     config_dir.join("tts.json")
 }
 
-fn sanitize_config(mut cfg: TtsConfig) -> TtsConfig {
+pub fn sanitize_config(mut cfg: TtsConfig) -> TtsConfig {
     if cfg.voice.trim().is_empty() || cfg.voice.chars().any(|c| c.is_control()) {
         cfg.voice = default_voice();
     } else {
@@ -158,7 +158,6 @@ pub fn ensure_default_tts_config(config_dir: &Path) -> TtsConfig {
     }
 }
 
-#[allow(dead_code)]
 pub fn save_tts_config(config_dir: &Path, cfg: &TtsConfig) -> Result<(), String> {
     fs::create_dir_all(config_dir)
         .map_err(|e| format!("Failed to create config directory: {e}"))?;
