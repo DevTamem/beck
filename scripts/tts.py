@@ -124,7 +124,8 @@ def main() -> int:
     audio_q: queue.Queue = queue.Queue(maxsize=2)
     quit_evt = threading.Event()
     state_lock = threading.Lock()
-    state: dict = {"gen": 0, "inflight_gen": None}
+    audio_play_lock = threading.Lock()
+    state: dict = {"gen": 0, "inflight_gen": None, "inflight_session_id": None}
 
     def drain_queue(q: queue.Queue) -> None:
         while True:
@@ -134,22 +135,42 @@ def main() -> int:
                 break
 
     def stop_audio_now() -> None:
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        with audio_play_lock:
+            try:
+                stream = sd.get_stream()
+                if stream is not None:
+                    try:
+                        stream.abort()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
+                sd.stop()
+            except Exception:
+                pass
+
+    def emit_session_event(event_name: str, session_id: int | None, extra: dict | None = None) -> bool:
+        payload: dict = {"event": event_name}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        if extra:
+            payload.update(extra)
+        return emit(payload)
 
     def cancel_current(emit_stopped: bool) -> int:
         with state_lock:
             state["gen"] += 1
             new_gen = state["gen"]
             prev_inflight = state["inflight_gen"]
+            prev_session_id = state["inflight_session_id"]
             state["inflight_gen"] = None
+            state["inflight_session_id"] = None
         drain_queue(speak_q)
         drain_queue(audio_q)
         stop_audio_now()
         if emit_stopped and prev_inflight is not None:
-            emit({"event": "stopped"})
+            emit_session_event("stopped", prev_session_id)
         return new_gen
 
     def put_audio_item(item, req_gen: int) -> bool:
@@ -177,20 +198,30 @@ def main() -> int:
 
             kind = item[0]
             req_gen = item[1]
+            session_id = item[2]
 
             with state_lock:
                 if req_gen != state["gen"]:
                     continue
 
             if kind == "audio":
-                _, _, audio, sample_rate = item
+                _, _, _, audio, sample_rate = item
                 if speaking_gen != req_gen:
                     speaking_gen = req_gen
-                    if not emit({"event": "speaking"}):
+                    if not emit_session_event("speaking", session_id):
                         quit_evt.set()
                         break
 
-                sd.play(audio, samplerate=sample_rate, blocking=False)
+                started_playback = False
+                with audio_play_lock:
+                    with state_lock:
+                        still_valid = req_gen == state["gen"] and not quit_evt.is_set()
+                    if still_valid:
+                        sd.play(audio, samplerate=sample_rate, blocking=False)
+                        started_playback = True
+
+                if not started_playback:
+                    continue
 
                 while not quit_evt.is_set():
                     with state_lock:
@@ -203,18 +234,19 @@ def main() -> int:
                             break
                     except Exception:
                         break
-                    time.sleep(0.015)
+                    time.sleep(0.005)
 
             elif kind == "end":
                 should_emit_done = False
                 with state_lock:
                     if state["inflight_gen"] == req_gen and state["gen"] == req_gen:
                         state["inflight_gen"] = None
+                        state["inflight_session_id"] = None
                         should_emit_done = True
                 if speaking_gen == req_gen:
                     speaking_gen = None
                 if should_emit_done:
-                    emit({"event": "done"})
+                    emit_session_event("done", session_id)
 
     def stdin_loop() -> None:
         try:
@@ -249,6 +281,12 @@ def main() -> int:
                 elif cmd == "speak":
                     text = str(msg.get("text", "")).strip()
                     voice = str(msg.get("voice") or args.voice).strip() or args.voice
+                    raw_session_id = msg.get("session_id")
+                    session_id = (
+                        int(raw_session_id)
+                        if isinstance(raw_session_id, int) and not isinstance(raw_session_id, bool)
+                        else None
+                    )
                     try:
                         speed = float(msg.get("speed", args.speed))
                     except (TypeError, ValueError):
@@ -258,10 +296,11 @@ def main() -> int:
                         state["gen"] += 1
                         req_gen = state["gen"]
                         state["inflight_gen"] = req_gen
+                        state["inflight_session_id"] = session_id
                     drain_queue(speak_q)
                     drain_queue(audio_q)
                     stop_audio_now()
-                    speak_q.put((req_gen, text, voice, speed))
+                    speak_q.put((req_gen, session_id, text, voice, speed))
         except (BrokenPipeError, OSError, ValueError):
             pass
         finally:
@@ -292,7 +331,7 @@ def main() -> int:
             if item is None or quit_evt.is_set():
                 break
 
-            req_gen, text, voice, speed = item
+            req_gen, session_id, text, voice, speed = item
 
             with state_lock:
                 if req_gen != state["gen"] or quit_evt.is_set():
@@ -301,7 +340,7 @@ def main() -> int:
             try:
                 sentences = split_sentences(text)
                 if not sentences:
-                    put_audio_item(("end", req_gen), req_gen)
+                    put_audio_item(("end", req_gen, session_id), req_gen)
                     continue
 
                 lang = infer_lang(voice)
@@ -337,22 +376,23 @@ def main() -> int:
                         f"synth {idx}/{total} ({len(sentence)} chars, {audio_ms:.0f}ms audio) in {synth_ms:.0f}ms"
                     )
 
-                    if not put_audio_item(("audio", req_gen, audio, sample_rate), req_gen):
+                    if not put_audio_item(("audio", req_gen, session_id, audio, sample_rate), req_gen):
                         cancelled = True
                         break
 
                 if not cancelled and not quit_evt.is_set():
-                    put_audio_item(("end", req_gen), req_gen)
+                    put_audio_item(("end", req_gen, session_id), req_gen)
             except Exception as exc:
                 log(f"speak error: {exc}")
                 should_emit_err = False
                 with state_lock:
                     if state["inflight_gen"] == req_gen:
                         state["inflight_gen"] = None
+                        state["inflight_session_id"] = None
                         should_emit_err = True
                 if should_emit_err:
-                    emit({"event": "error", "message": str(exc)})
-                    emit({"event": "stopped"})
+                    emit_session_event("error", session_id, {"message": str(exc)})
+                    emit_session_event("stopped", session_id)
     except KeyboardInterrupt:
         pass
     finally:
