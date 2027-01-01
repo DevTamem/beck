@@ -13,7 +13,7 @@ use audio::{
     NO_SPEECH_TIMEOUT_MS, SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
 };
 use history::{HistoryEntry, HistoryStore, HISTORY_UPDATED_EVENT};
-use router::WhisperWorker;
+use router::{RouteErrorKind, WhisperWorker};
 use timer::{TimerManager, TimerStatePayload};
 use tts::{TtsConfig, TtsEvent, TtsEventKind, TtsManager};
 use wakeword::{WakeWordConfig, WakeWordManager};
@@ -21,7 +21,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
@@ -82,14 +82,17 @@ enum TrayIconKind {
     Idle = 0,
     Listening = 1,
     Muted = 2,
+    Thinking = 3,
+    Error = 4,
 }
 
 impl TrayIconKind {
     fn image(self) -> tauri::image::Image<'static> {
         match self {
-            Self::Idle => tauri::include_image!("icons/32x32.png"),
+            Self::Idle | Self::Error => tauri::include_image!("icons/32x32.png"),
             Self::Listening => tauri::include_image!("icons/tray-listening.png"),
             Self::Muted => tauri::include_image!("icons/tray-muted.png"),
+            Self::Thinking => tauri::include_image!("icons/tray/tray-thinking.png"),
         }
     }
 
@@ -98,6 +101,8 @@ impl TrayIconKind {
             Self::Idle => "Beck — Idle",
             Self::Listening => "Beck — Listening",
             Self::Muted => "Beck — Muted",
+            Self::Thinking => "Beck — Thinking",
+            Self::Error => "Beck — Error",
         }
     }
 }
@@ -108,12 +113,12 @@ struct TrayMenuHandles {
     toggle_mute: MenuItem<tauri::Wry>,
 }
 
-fn is_ui_listening(state: &BeckState) -> bool {
+fn ui_status_str(state: &BeckState) -> String {
     state
         .ui
         .lock()
-        .map(|ui| ui.status == "listening")
-        .unwrap_or(false)
+        .map(|ui| ui.status.clone())
+        .unwrap_or_default()
 }
 
 fn is_wakeword_enabled(state: &BeckState) -> bool {
@@ -133,10 +138,13 @@ fn is_pill_window_visible(app: &AppHandle) -> bool {
 fn compute_tray_kind(state: &BeckState) -> TrayIconKind {
     if state.muted.load(Ordering::SeqCst) {
         TrayIconKind::Muted
-    } else if is_ui_listening(state) {
-        TrayIconKind::Listening
     } else {
-        TrayIconKind::Idle
+        match ui_status_str(state).as_str() {
+            "listening" => TrayIconKind::Listening,
+            "thinking" | "transcribing" | "running" => TrayIconKind::Thinking,
+            "error" => TrayIconKind::Error,
+            _ => TrayIconKind::Idle,
+        }
     }
 }
 
@@ -237,6 +245,7 @@ struct BeckState {
     barge_in_monitor: Mutex<Option<BargeInMonitorHandle>>,
     worker: Mutex<Option<WhisperWorker>>,
     active_agy_pid: Mutex<Option<u32>>,
+    active_agy_cancel: Mutex<Option<Arc<AtomicBool>>>,
     config_dir: Mutex<Option<PathBuf>>,
     history: HistoryStore,
     wakeword: WakeWordManager,
@@ -264,6 +273,7 @@ impl Default for BeckState {
             barge_in_monitor: Mutex::new(None),
             worker: Mutex::new(None),
             active_agy_pid: Mutex::new(None),
+            active_agy_cancel: Mutex::new(None),
             config_dir: Mutex::new(None),
             history: HistoryStore::default(),
             wakeword: WakeWordManager::default(),
@@ -728,6 +738,11 @@ fn take_active_recorder(app: &AppHandle, expected_session: Option<u64>) -> Optio
 
 fn abort_active_agy(app: &AppHandle, wait: bool) {
     let state = app.state::<BeckState>();
+    if let Ok(mut guard) = state.active_agy_cancel.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
     let pid = state
         .active_agy_pid
         .lock()
@@ -1105,15 +1120,45 @@ fn execute_transcript_for_run(
         ui.transcribe_ms = transcribe_ms;
     }
 
+    let agy_cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = app.state::<BeckState>().active_agy_cancel.lock() {
+        *guard = Some(Arc::clone(&agy_cancel));
+    }
+
     let route_result = {
         let state = app.state::<BeckState>();
         router::route_transcript(
             &transcript,
             &state.active_agy_pid,
+            &agy_cancel,
             cfg_dir.as_deref(),
             &state.timer,
         )
     };
+
+    if let Ok(mut guard) = app.state::<BeckState>().active_agy_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &agy_cancel))
+        {
+            *guard = None;
+        }
+    }
+
+    if let Err(ref route_err) = route_result {
+        if route_err.kind == RouteErrorKind::Cancelled {
+            let route = history::classify_route(predicted_target, predicted_detail);
+            let entries = app.state::<BeckState>().history.record(
+                &transcript,
+                route,
+                route_err.kind.as_history_status(),
+                Some(&route_err.message),
+                Some(route_err.elapsed_ms),
+            );
+            emit_history_updated(&app, entries);
+            return;
+        }
+    }
 
     if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
         return;
@@ -1129,6 +1174,7 @@ fn execute_transcript_for_run(
                     route,
                     "ok",
                     Some(&outcome.output),
+                    Some(outcome.elapsed_ms as u64),
                 );
                 emit_history_updated(&app, entries);
             }
@@ -1182,18 +1228,22 @@ fn execute_transcript_for_run(
                 }
             }
         }
-        Err(err) => {
+        Err(route_err) => {
             let route = history::classify_route(predicted_target, predicted_detail);
-            let entries = app
-                .state::<BeckState>()
-                .history
-                .record(&transcript, route, "error", Some(&err));
+            let entries = app.state::<BeckState>().history.record(
+                &transcript,
+                route,
+                route_err.kind.as_history_status(),
+                Some(&route_err.message),
+                Some(route_err.elapsed_ms),
+            );
             emit_history_updated(&app, entries);
 
             update_and_emit(&app, |ui| {
                 ui.status = "error".to_string();
                 ui.status_text = None;
-                ui.error = Some(err);
+                ui.action_ms = Some(route_err.elapsed_ms);
+                ui.error = Some(route_err.message);
             });
         }
     }
@@ -1460,6 +1510,21 @@ fn toggle_recording_internal(app: AppHandle) {
     if let Some(handle) = take_active_recorder(&app, None) {
         finish_recording_and_transcribe(app, handle);
         return;
+    }
+
+    // Pressing the activation hotkey while in `thinking` cancels the in-flight agy call
+    // and transitions immediately to `listening`.
+    let is_thinking = app
+        .state::<BeckState>()
+        .ui
+        .lock()
+        .map(|ui| ui.status == "thinking")
+        .unwrap_or(false);
+    if is_thinking {
+        let state = app.state::<BeckState>();
+        state.run_gen.fetch_add(1, Ordering::SeqCst);
+        abort_active_agy(&app, false);
+        state.busy.store(false, Ordering::SeqCst);
     }
 
     begin_listening_internal(app, None);

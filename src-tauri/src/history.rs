@@ -19,6 +19,8 @@ pub struct HistoryEntry {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
 }
 
 struct HistoryInner {
@@ -154,6 +156,7 @@ impl HistoryStore {
         route: impl Into<String>,
         status: &str,
         detail: Option<&str>,
+        latency_ms: Option<u64>,
     ) -> Vec<HistoryEntry> {
         let transcript = transcript.into().trim().to_string();
         let route = route.into();
@@ -174,6 +177,7 @@ impl HistoryStore {
             route,
             status: status.to_string(),
             detail,
+            latency_ms,
         });
 
         while guard.entries.len() > MAX_HISTORY_ENTRIES {
@@ -225,13 +229,14 @@ mod tests {
     fn caps_at_50_entries_newest_first() {
         let store = HistoryStore::default();
         for i in 1..=60 {
-            store.record(format!("command {i}"), "win32", "ok", Some("done"));
+            store.record(format!("command {i}"), "win32", "ok", Some("done"), Some(12));
         }
 
         let entries = store.list();
         assert_eq!(entries.len(), MAX_HISTORY_ENTRIES);
         assert_eq!(entries[0].transcript, "command 60");
         assert_eq!(entries[0].id, 60);
+        assert_eq!(entries[0].latency_ms, Some(12));
         assert_eq!(entries[MAX_HISTORY_ENTRIES - 1].transcript, "command 11");
         assert_eq!(entries[MAX_HISTORY_ENTRIES - 1].id, 11);
 
@@ -244,8 +249,8 @@ mod tests {
     #[test]
     fn find_transcript_and_clear_work() {
         let store = HistoryStore::default();
-        store.record("mute", "win32", "ok", Some("Muted"));
-        store.record("set a 5 minute timer", "timer", "ok", None);
+        store.record("mute", "win32", "ok", Some("Muted"), Some(4));
+        store.record("set a 5 minute timer", "timer", "ok", None, Some(2));
 
         assert_eq!(store.find_transcript(1).as_deref(), Some("mute"));
         assert_eq!(
@@ -271,8 +276,8 @@ mod tests {
         {
             let store = HistoryStore::default();
             store.load(&temp_dir);
-            store.record("first", "win32", "ok", Some("ok 1"));
-            store.record("second", "macro", "error", Some("failed"));
+            store.record("first", "win32", "ok", Some("ok 1"), Some(15));
+            store.record("second", "macro", "timeout", Some("timed out"), Some(20_000));
         }
 
         let reloaded = HistoryStore::default();
@@ -280,14 +285,36 @@ mod tests {
         let before = reloaded.list();
         assert_eq!(before.len(), 2);
         assert_eq!(before[0].transcript, "second");
-        assert_eq!(before[0].status, "error");
+        assert_eq!(before[0].status, "timeout");
+        assert_eq!(before[0].latency_ms, Some(20_000));
         assert_eq!(before[1].transcript, "first");
+        assert_eq!(before[1].latency_ms, Some(15));
 
-        let after = reloaded.record("third", "agy", "ok", None);
+        let after = reloaded.record("third", "agy:files", "cancelled", Some("Cancelled."), Some(420));
         assert_eq!(after.len(), 3);
         assert_eq!(after[0].id, 3);
         assert_eq!(after[0].transcript, "third");
+        assert_eq!(after[0].status, "cancelled");
+        assert_eq!(after[0].latency_ms, Some(420));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn deserializes_legacy_history_without_latency_ms() {
+        let legacy_json = r#"[
+            {
+                "id": 7,
+                "timestamp": 1700000000000,
+                "transcript": "what time is it",
+                "route": "local",
+                "status": "ok",
+                "detail": "3:15 PM"
+            }
+        ]"#;
+        let parsed: Vec<HistoryEntry> = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, 7);
+        assert_eq!(parsed[0].latency_ms, None);
     }
 }
