@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,6 +43,8 @@ pub struct TtsConfig {
     pub max_chars: usize,
     #[serde(default)]
     pub speak_local_actions: bool,
+    #[serde(default)]
+    pub voice_barge_in: bool,
 }
 
 impl Default for TtsConfig {
@@ -53,6 +55,7 @@ impl Default for TtsConfig {
             speed: default_speed(),
             max_chars: default_max_chars(),
             speak_local_actions: false,
+            voice_barge_in: false,
         }
     }
 }
@@ -66,9 +69,17 @@ pub enum TtsEventKind {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtsEvent {
+    pub kind: TtsEventKind,
+    pub session_id: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct TtsWorkerEvent {
     event: String,
+    #[serde(default)]
+    session_id: Option<u64>,
     #[serde(default)]
     voice: Option<String>,
     #[serde(default)]
@@ -78,6 +89,7 @@ struct TtsWorkerEvent {
 #[derive(Serialize)]
 struct SpeakCommand<'a> {
     cmd: &'static str,
+    session_id: u64,
     text: &'a str,
     voice: &'a str,
     speed: f32,
@@ -89,7 +101,15 @@ struct SimpleCommand {
 }
 
 #[derive(Debug, Clone)]
+struct ActivePlayback {
+    session_id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
 struct PendingSpeak {
+    session_id: u64,
+    cancelled: Arc<AtomicBool>,
     text: String,
     voice: String,
     speed: f32,
@@ -141,13 +161,14 @@ pub fn ensure_default_tts_config(config_dir: &Path) -> TtsConfig {
         Ok(cfg) => {
             let cfg = sanitize_config(cfg);
             eprintln!(
-                "[tts] loaded config from {} (enabled={}, voice={}, speed={:.2}, max_chars={}, speak_local_actions={})",
+                "[tts] loaded config from {} (enabled={}, voice={}, speed={:.2}, max_chars={}, speak_local_actions={}, voice_barge_in={})",
                 path.display(),
                 cfg.enabled,
                 cfg.voice,
                 cfg.speed,
                 cfg.max_chars,
-                cfg.speak_local_actions
+                cfg.speak_local_actions,
+                cfg.voice_barge_in
             );
             cfg
         }
@@ -425,20 +446,22 @@ impl ActiveTtsWorker {
         false
     }
 
-    fn send_speak_now(&self, text: &str, voice: &str, speed: f32) -> bool {
+    fn send_speak_now(&self, session_id: u64, text: &str, voice: &str, speed: f32) -> bool {
         if !self.alive.load(Ordering::SeqCst) {
             return false;
         }
         self.speaking.store(true, Ordering::SeqCst);
         let cmd = SpeakCommand {
             cmd: "speak",
+            session_id,
             text,
             voice,
             speed,
         };
         if self.send_json(&cmd) {
             eprintln!(
-                "[tts] speak sent ({} chars, voice={}, speed={:.2})",
+                "[tts] speak sent (session={}, {} chars, voice={}, speed={:.2})",
+                session_id,
                 text.chars().count(),
                 voice,
                 speed
@@ -481,6 +504,8 @@ pub struct TtsManager {
     worker: Mutex<Option<Arc<ActiveTtsWorker>>>,
     starting: AtomicBool,
     speaking: Arc<AtomicBool>,
+    session_gen: Arc<AtomicU64>,
+    active_playback: Arc<Mutex<Option<ActivePlayback>>>,
     pending_speak: Arc<Mutex<Option<PendingSpeak>>>,
 }
 
@@ -490,7 +515,39 @@ impl Default for TtsManager {
             worker: Mutex::new(None),
             starting: AtomicBool::new(false),
             speaking: Arc::new(AtomicBool::new(false)),
+            session_gen: Arc::new(AtomicU64::new(0)),
+            active_playback: Arc::new(Mutex::new(None)),
             pending_speak: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+fn is_active_session(
+    evt_session_id: Option<u64>,
+    session_gen: &AtomicU64,
+    active_playback: &Mutex<Option<ActivePlayback>>,
+) -> Option<u64> {
+    let current = session_gen.load(Ordering::SeqCst);
+    let sid = evt_session_id?;
+    if sid != current {
+        return None;
+    }
+    if let Ok(guard) = active_playback.lock() {
+        if let Some(active) = guard.as_ref() {
+            if active.session_id != sid || active.cancelled.load(Ordering::SeqCst) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(sid)
+}
+
+fn clear_active_if_matches(active_playback: &Mutex<Option<ActivePlayback>>, session_id: u64) {
+    if let Ok(mut guard) = active_playback.lock() {
+        if guard.as_ref().map(|a| a.session_id) == Some(session_id) {
+            *guard = None;
         }
     }
 }
@@ -500,7 +557,7 @@ impl TtsManager {
         &self,
         config_dir: &Path,
         cfg: &TtsConfig,
-        on_event: impl Fn(TtsEventKind) + Send + Sync + 'static,
+        on_event: impl Fn(TtsEvent) + Send + Sync + 'static,
     ) -> Result<(), String> {
         self.starting.store(true, Ordering::SeqCst);
         self.shutdown_worker_only(false);
@@ -589,6 +646,8 @@ impl TtsManager {
         let alive = Arc::new(AtomicBool::new(true));
         let ready = Arc::new(AtomicBool::new(false));
         let speaking = Arc::clone(&self.speaking);
+        let session_gen = Arc::clone(&self.session_gen);
+        let active_playback = Arc::clone(&self.active_playback);
         let pending_speak = Arc::clone(&self.pending_speak);
 
         let active = Arc::new(ActiveTtsWorker {
@@ -626,41 +685,97 @@ impl TtsManager {
                                         "[tts] ready (voice={})",
                                         evt.voice.as_deref().unwrap_or("unknown")
                                     );
-                                    on_event(TtsEventKind::Ready);
+                                    on_event(TtsEvent {
+                                        kind: TtsEventKind::Ready,
+                                        session_id: session_gen.load(Ordering::SeqCst),
+                                    });
 
                                     let queued = pending_speak.lock().ok().and_then(|mut g| g.take());
                                     if let Some(p) = queued {
-                                        eprintln!(
-                                            "[tts] flushing queued speak ({} chars)",
-                                            p.text.chars().count()
-                                        );
-                                        if !active_for_reader.send_speak_now(&p.text, &p.voice, p.speed) {
-                                            on_event(TtsEventKind::Stopped);
+                                        if p.session_id == session_gen.load(Ordering::SeqCst)
+                                            && !p.cancelled.load(Ordering::SeqCst)
+                                        {
+                                            eprintln!(
+                                                "[tts] flushing queued speak (session={}, {} chars)",
+                                                p.session_id,
+                                                p.text.chars().count()
+                                            );
+                                            if !active_for_reader.send_speak_now(
+                                                p.session_id,
+                                                &p.text,
+                                                &p.voice,
+                                                p.speed,
+                                            ) {
+                                                clear_active_if_matches(&active_playback, p.session_id);
+                                                on_event(TtsEvent {
+                                                    kind: TtsEventKind::Stopped,
+                                                    session_id: p.session_id,
+                                                });
+                                            }
                                         }
                                     }
                                 }
                                 "speaking" => {
-                                    speaking.store(true, Ordering::SeqCst);
-                                    eprintln!("[tts] speaking");
-                                    on_event(TtsEventKind::Speaking);
+                                    if let Some(sid) = is_active_session(
+                                        evt.session_id,
+                                        &session_gen,
+                                        &active_playback,
+                                    ) {
+                                        speaking.store(true, Ordering::SeqCst);
+                                        eprintln!("[tts] speaking (session={sid})");
+                                        on_event(TtsEvent {
+                                            kind: TtsEventKind::Speaking,
+                                            session_id: sid,
+                                        });
+                                    }
                                 }
                                 "done" => {
-                                    speaking.store(false, Ordering::SeqCst);
-                                    eprintln!("[tts] done");
-                                    on_event(TtsEventKind::Done);
+                                    if let Some(sid) = is_active_session(
+                                        evt.session_id,
+                                        &session_gen,
+                                        &active_playback,
+                                    ) {
+                                        clear_active_if_matches(&active_playback, sid);
+                                        speaking.store(false, Ordering::SeqCst);
+                                        eprintln!("[tts] done (session={sid})");
+                                        on_event(TtsEvent {
+                                            kind: TtsEventKind::Done,
+                                            session_id: sid,
+                                        });
+                                    }
                                 }
                                 "stopped" => {
-                                    speaking.store(false, Ordering::SeqCst);
-                                    eprintln!("[tts] stopped");
-                                    on_event(TtsEventKind::Stopped);
+                                    if let Some(sid) = is_active_session(
+                                        evt.session_id,
+                                        &session_gen,
+                                        &active_playback,
+                                    ) {
+                                        clear_active_if_matches(&active_playback, sid);
+                                        speaking.store(false, Ordering::SeqCst);
+                                        eprintln!("[tts] stopped (session={sid})");
+                                        on_event(TtsEvent {
+                                            kind: TtsEventKind::Stopped,
+                                            session_id: sid,
+                                        });
+                                    }
                                 }
                                 "error" => {
                                     eprintln!(
                                         "[tts] error: {}",
                                         evt.message.as_deref().unwrap_or("unknown error")
                                     );
-                                    speaking.store(false, Ordering::SeqCst);
-                                    on_event(TtsEventKind::Error);
+                                    if let Some(sid) = is_active_session(
+                                        evt.session_id,
+                                        &session_gen,
+                                        &active_playback,
+                                    ) {
+                                        clear_active_if_matches(&active_playback, sid);
+                                        speaking.store(false, Ordering::SeqCst);
+                                        on_event(TtsEvent {
+                                            kind: TtsEventKind::Error,
+                                            session_id: sid,
+                                        });
+                                    }
                                 }
                                 other => {
                                     eprintln!("[tts] unknown event: {other}");
@@ -684,27 +799,59 @@ impl TtsManager {
             if let Ok(mut pending) = pending_speak.lock() {
                 *pending = None;
             }
+            let exited_sid = active_playback
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .map(|a| a.session_id)
+                .unwrap_or_else(|| session_gen.load(Ordering::SeqCst));
             eprintln!("[tts] worker exited (pid={pid}, status={status:?})");
             if speaking.swap(false, Ordering::SeqCst) {
-                on_event(TtsEventKind::Stopped);
+                on_event(TtsEvent {
+                    kind: TtsEventKind::Stopped,
+                    session_id: exited_sid,
+                });
             }
         });
 
         Ok(())
     }
 
-    pub fn speak(&self, text: &str, voice: &str, speed: f32) -> bool {
+    pub fn speak(&self, text: &str, voice: &str, speed: f32) -> Option<u64> {
+        // Cancel any previous in-flight playback handle first.
+        if let Ok(mut prev) = self.active_playback.lock() {
+            if let Some(old) = prev.take() {
+                old.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Ok(mut pending) = self.pending_speak.lock() {
+            *pending = None;
+        }
+
         let active = self.worker.lock().ok().and_then(|g| g.clone());
         match active {
             Some(worker) if worker.alive.load(Ordering::SeqCst) => {
+                let session_id = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                if let Ok(mut slot) = self.active_playback.lock() {
+                    *slot = Some(ActivePlayback {
+                        session_id,
+                        cancelled: Arc::clone(&cancelled),
+                    });
+                }
+
                 if worker.ready.load(Ordering::SeqCst) {
-                    if let Ok(mut pending) = self.pending_speak.lock() {
-                        *pending = None;
+                    if worker.send_speak_now(session_id, text, voice, speed) {
+                        Some(session_id)
+                    } else {
+                        clear_active_if_matches(&self.active_playback, session_id);
+                        None
                     }
-                    worker.send_speak_now(text, voice, speed)
                 } else {
                     if let Ok(mut pending) = self.pending_speak.lock() {
                         *pending = Some(PendingSpeak {
+                            session_id,
+                            cancelled,
                             text: text.to_string(),
                             voice: voice.to_string(),
                             speed,
@@ -712,16 +859,27 @@ impl TtsManager {
                     }
                     self.speaking.store(true, Ordering::SeqCst);
                     eprintln!(
-                        "[tts] worker warming up; queued speak ({} chars, voice={})",
+                        "[tts] worker warming up; queued speak (session={}, {} chars, voice={})",
+                        session_id,
                         text.chars().count(),
                         voice
                     );
-                    true
+                    Some(session_id)
                 }
             }
             _ if self.starting.load(Ordering::SeqCst) => {
+                let session_id = self.session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                if let Ok(mut slot) = self.active_playback.lock() {
+                    *slot = Some(ActivePlayback {
+                        session_id,
+                        cancelled: Arc::clone(&cancelled),
+                    });
+                }
                 if let Ok(mut pending) = self.pending_speak.lock() {
                     *pending = Some(PendingSpeak {
+                        session_id,
+                        cancelled,
                         text: text.to_string(),
                         voice: voice.to_string(),
                         speed,
@@ -729,28 +887,40 @@ impl TtsManager {
                 }
                 self.speaking.store(true, Ordering::SeqCst);
                 eprintln!(
-                    "[tts] worker still spawning; queued speak ({} chars, voice={})",
+                    "[tts] worker still spawning; queued speak (session={}, {} chars, voice={})",
+                    session_id,
                     text.chars().count(),
                     voice
                 );
-                true
+                Some(session_id)
             }
             _ => {
                 eprintln!("[tts] speak skipped: worker is not running");
-                false
+                None
             }
         }
     }
 
-    pub fn stop_speaking(&self) {
+    pub fn stop_speaking(&self) -> bool {
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.active_playback.lock() {
+            if let Some(active) = slot.take() {
+                active.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
         if let Ok(mut pending) = self.pending_speak.lock() {
             *pending = None;
         }
-        self.speaking.store(false, Ordering::SeqCst);
+        let was_speaking = self.speaking.swap(false, Ordering::SeqCst);
         let active = self.worker.lock().ok().and_then(|g| g.clone());
         if let Some(worker) = active {
             worker.stop_speaking();
         }
+        was_speaking
+    }
+
+    pub fn current_session_id(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -766,6 +936,12 @@ impl TtsManager {
 
     pub fn shutdown(&self, wait: bool) {
         self.starting.store(false, Ordering::SeqCst);
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut slot) = self.active_playback.lock() {
+            if let Some(active) = slot.take() {
+                active.cancelled.store(true, Ordering::SeqCst);
+            }
+        }
         if let Ok(mut pending) = self.pending_speak.lock() {
             *pending = None;
         }

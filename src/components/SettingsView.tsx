@@ -9,6 +9,7 @@ interface SettingsPayload {
   ttsVoice: string;
   ttsSpeed: number;
   ttsSpeakLocalActions: boolean;
+  voiceBargeIn: boolean;
   autostartAvailable: boolean;
   autostartEnabled: boolean;
 }
@@ -35,6 +36,7 @@ const DEFAULT_SETTINGS: SettingsPayload = {
   ttsVoice: "af_heart",
   ttsSpeed: 1.0,
   ttsSpeakLocalActions: false,
+  voiceBargeIn: false,
   autostartAvailable: false,
   autostartEnabled: false,
 };
@@ -195,6 +197,7 @@ export function SettingsView() {
     voice?: string;
     speed?: number;
     speakLocalActions?: boolean;
+    voiceBargeIn?: boolean;
   }) => {
     setErrorMsg(null);
     const enabled = patch.enabled ?? settings.ttsEnabled;
@@ -202,12 +205,14 @@ export function SettingsView() {
     const speed = patch.speed ?? speedDraft;
     const speakLocalActions =
       patch.speakLocalActions ?? settings.ttsSpeakLocalActions;
+    const voiceBargeIn = patch.voiceBargeIn ?? settings.voiceBargeIn;
 
     invoke<SettingsPayload>("update_tts_settings", {
       enabled,
       voice,
       speed,
       speakLocalActions,
+      voiceBargeIn,
     })
       .then((next) => {
         setSettings(next);
@@ -462,6 +467,24 @@ export function SettingsView() {
                     onChange={(speakLocalActions) =>
                       commitTts({ speakLocalActions })
                     }
+                  />
+                </div>
+
+                {/* Voice barge-in (headphones) */}
+                <div className="flex items-center justify-between gap-3 pt-1">
+                  <div className="min-w-0">
+                    <div className="text-[12px] text-zinc-200">
+                      Voice barge-in (headphones)
+                    </div>
+                    <p className="m-0 mt-0.5 text-[11px] text-zinc-500">
+                      Interrupt speech by talking; may self-trigger on speakers
+                      (no AEC).
+                    </p>
+                  </div>
+                  <Toggle
+                    checked={settings.voiceBargeIn}
+                    label="Voice barge-in (headphones)"
+                    onChange={(voiceBargeIn) => commitTts({ voiceBargeIn })}
                   />
                 </div>
               </section>
