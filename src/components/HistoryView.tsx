@@ -8,8 +8,15 @@ export interface HistoryEntry {
   timestamp: number;
   transcript: string;
   route: string;
-  status: "ok" | "error" | string;
+  status: "ok" | "error" | "timeout" | "cancelled" | string;
   detail?: string | null;
+  latencyMs?: number | null;
+}
+
+function formatLatency(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  if (safe < 1000) return `${safe}ms`;
+  return `${(safe / 1000).toFixed(1)}s`;
 }
 
 function formatCompactTimestamp(tsMs: number, nowMs: number): string {
@@ -183,13 +190,18 @@ export function HistoryView() {
             <ul className="m-0 list-none divide-y divide-zinc-800/80 p-0">
               {entries.map((entry) => {
                 const isError = entry.status === "error";
+                const isTimeout = entry.status === "timeout";
+                const isCancelled = entry.status === "cancelled";
+                const isFailed = isError || isTimeout;
                 const isCopied = copiedId === entry.id;
                 const isRerunning = rerunningId === entry.id;
 
                 return (
                   <li
                     key={entry.id}
-                    className="group px-3.5 py-2.5 transition-colors hover:bg-zinc-900/60"
+                    className={`group px-3.5 py-2.5 transition-colors hover:bg-zinc-900/60 ${
+                      isFailed ? "border-l-2 border-l-zinc-400 pl-3" : ""
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <p className="m-0 min-w-0 flex-1 break-words text-[12.5px] leading-snug text-zinc-100 select-text">
@@ -203,7 +215,7 @@ export function HistoryView() {
                     {entry.detail && (
                       <p
                         className={`m-0 mt-1 line-clamp-2 break-words text-[11px] leading-snug select-text ${
-                          isError ? "text-zinc-300" : "text-zinc-500"
+                          isFailed ? "text-zinc-300" : "text-zinc-500"
                         }`}
                       >
                         {entry.detail}
@@ -211,17 +223,27 @@ export function HistoryView() {
                     )}
 
                     <div className="mt-2 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider text-zinc-400">
                           {entry.route}
                         </span>
-                        {isError && (
-                          <span className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider text-zinc-200">
+                        {entry.latencyMs != null && (
+                          <span className="beck-tabular font-mono text-[9.5px] text-zinc-500">
+                            {formatLatency(entry.latencyMs)}
+                          </span>
+                        )}
+                        {isFailed && (
+                          <span className="inline-flex items-center gap-1 rounded border border-zinc-600 bg-zinc-900 px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider text-zinc-100">
                             <span
-                              className="h-1.5 w-1.5 rounded-full bg-zinc-200"
+                              className="h-1.5 w-1.5 rounded-full bg-zinc-100"
                               aria-hidden="true"
                             />
-                            error
+                            {isTimeout ? "timeout" : "error"}
+                          </span>
+                        )}
+                        {isCancelled && (
+                          <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wider text-zinc-400">
+                            cancelled
                           </span>
                         )}
                       </div>

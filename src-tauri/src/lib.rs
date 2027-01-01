@@ -9,19 +9,19 @@ mod wakeword;
 mod win32;
 
 use audio::{
-    RecordingHandle, RecordingMonitor, MAX_RECORDING_MS, MIN_SPEECH_MS, NO_SPEECH_TIMEOUT_MS,
-    SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
+    BargeInMonitorHandle, RecordingHandle, RecordingMonitor, MAX_RECORDING_MS, MIN_SPEECH_MS,
+    NO_SPEECH_TIMEOUT_MS, SPEECH_RMS_THRESHOLD, TRAILING_SILENCE_MS,
 };
 use history::{HistoryEntry, HistoryStore, HISTORY_UPDATED_EVENT};
-use router::WhisperWorker;
+use router::{RouteErrorKind, WhisperWorker};
 use timer::{TimerManager, TimerStatePayload};
-use tts::{TtsConfig, TtsEventKind, TtsManager};
+use tts::{TtsConfig, TtsEvent, TtsEventKind, TtsManager};
 use wakeword::{WakeWordConfig, WakeWordManager};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder};
@@ -82,14 +82,17 @@ enum TrayIconKind {
     Idle = 0,
     Listening = 1,
     Muted = 2,
+    Thinking = 3,
+    Error = 4,
 }
 
 impl TrayIconKind {
     fn image(self) -> tauri::image::Image<'static> {
         match self {
-            Self::Idle => tauri::include_image!("icons/32x32.png"),
+            Self::Idle | Self::Error => tauri::include_image!("icons/32x32.png"),
             Self::Listening => tauri::include_image!("icons/tray-listening.png"),
             Self::Muted => tauri::include_image!("icons/tray-muted.png"),
+            Self::Thinking => tauri::include_image!("icons/tray/tray-thinking.png"),
         }
     }
 
@@ -98,6 +101,8 @@ impl TrayIconKind {
             Self::Idle => "Beck — Idle",
             Self::Listening => "Beck — Listening",
             Self::Muted => "Beck — Muted",
+            Self::Thinking => "Beck — Thinking",
+            Self::Error => "Beck — Error",
         }
     }
 }
@@ -108,12 +113,12 @@ struct TrayMenuHandles {
     toggle_mute: MenuItem<tauri::Wry>,
 }
 
-fn is_ui_listening(state: &BeckState) -> bool {
+fn ui_status_str(state: &BeckState) -> String {
     state
         .ui
         .lock()
-        .map(|ui| ui.status == "listening")
-        .unwrap_or(false)
+        .map(|ui| ui.status.clone())
+        .unwrap_or_default()
 }
 
 fn is_wakeword_enabled(state: &BeckState) -> bool {
@@ -133,10 +138,13 @@ fn is_pill_window_visible(app: &AppHandle) -> bool {
 fn compute_tray_kind(state: &BeckState) -> TrayIconKind {
     if state.muted.load(Ordering::SeqCst) {
         TrayIconKind::Muted
-    } else if is_ui_listening(state) {
-        TrayIconKind::Listening
     } else {
-        TrayIconKind::Idle
+        match ui_status_str(state).as_str() {
+            "listening" => TrayIconKind::Listening,
+            "thinking" | "transcribing" | "running" => TrayIconKind::Thinking,
+            "error" => TrayIconKind::Error,
+            _ => TrayIconKind::Idle,
+        }
     }
 }
 
@@ -219,6 +227,7 @@ pub struct SettingsPayload {
     pub tts_voice: String,
     pub tts_speed: f32,
     pub tts_speak_local_actions: bool,
+    pub voice_barge_in: bool,
     pub autostart_available: bool,
     pub autostart_enabled: bool,
 }
@@ -233,8 +242,10 @@ pub struct MacrosPayload {
 struct BeckState {
     ui: Mutex<UiState>,
     recorder: Mutex<Option<(u64, RecordingHandle)>>,
+    barge_in_monitor: Mutex<Option<BargeInMonitorHandle>>,
     worker: Mutex<Option<WhisperWorker>>,
     active_agy_pid: Mutex<Option<u32>>,
+    active_agy_cancel: Mutex<Option<Arc<AtomicBool>>>,
     config_dir: Mutex<Option<PathBuf>>,
     history: HistoryStore,
     wakeword: WakeWordManager,
@@ -259,8 +270,10 @@ impl Default for BeckState {
         Self {
             ui: Mutex::new(UiState::default()),
             recorder: Mutex::new(None),
+            barge_in_monitor: Mutex::new(None),
             worker: Mutex::new(None),
             active_agy_pid: Mutex::new(None),
+            active_agy_cancel: Mutex::new(None),
             config_dir: Mutex::new(None),
             history: HistoryStore::default(),
             wakeword: WakeWordManager::default(),
@@ -394,6 +407,7 @@ fn handle_timer_finished(app: &AppHandle, label: Option<String>) {
             && state
                 .tts
                 .speak(&spoken, &tts_cfg.voice, tts_cfg.speed)
+                .is_some()
         {
             refresh_escape_shortcut(app);
         }
@@ -667,6 +681,7 @@ fn build_settings_payload(app: &AppHandle) -> SettingsPayload {
         tts_voice: tts_cfg.voice,
         tts_speed: tts_cfg.speed,
         tts_speak_local_actions: tts_cfg.speak_local_actions,
+        voice_barge_in: tts_cfg.voice_barge_in,
         autostart_available,
         autostart_enabled,
     }
@@ -723,6 +738,11 @@ fn take_active_recorder(app: &AppHandle, expected_session: Option<u64>) -> Optio
 
 fn abort_active_agy(app: &AppHandle, wait: bool) {
     let state = app.state::<BeckState>();
+    if let Ok(mut guard) = state.active_agy_cancel.lock() {
+        if let Some(flag) = guard.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
     let pid = state
         .active_agy_pid
         .lock()
@@ -773,12 +793,119 @@ fn schedule_wake_resume(app: &AppHandle) {
             .lock()
             .map(|r| r.is_some())
             .unwrap_or(true);
-        if still_enabled
-            && !state.busy.load(Ordering::SeqCst)
-            && !is_recording
-            && !state.tts.is_speaking()
-        {
+        if still_enabled && !state.busy.load(Ordering::SeqCst) && !is_recording {
             state.wakeword.resume_now();
+        }
+    });
+}
+
+fn resume_wake_for_speaking(app: &AppHandle) {
+    let state = app.state::<BeckState>();
+    let enabled = state
+        .wakeword_cfg
+        .lock()
+        .map(|cfg| cfg.enabled)
+        .unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    let is_recording = state
+        .recorder
+        .lock()
+        .map(|r| r.is_some())
+        .unwrap_or(true);
+    if !state.busy.load(Ordering::SeqCst) && !is_recording {
+        state.wakeword.cancel_pending_resume();
+        state.wakeword.resume_now();
+    }
+}
+
+fn stop_barge_in_monitor(app: &AppHandle) {
+    let handle = app
+        .state::<BeckState>()
+        .barge_in_monitor
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(h) = handle {
+        h.stop();
+    }
+}
+
+fn handle_voice_barge_in(app: AppHandle, tts_session_id: u64, pre_roll_16k: Vec<i16>) {
+    // Clear the stored monitor handle without blocking the monitor thread.
+    if let Ok(mut slot) = app.state::<BeckState>().barge_in_monitor.lock() {
+        let _ = slot.take();
+    }
+
+    let state = app.state::<BeckState>();
+    if !state.tts.is_speaking() || state.tts.current_session_id() != tts_session_id {
+        return;
+    }
+
+    eprintln!(
+        "[barge-in] voice VAD triggered (tts_session={}, pre_roll_samples={})",
+        tts_session_id,
+        pre_roll_16k.len()
+    );
+    state.tts.stop_speaking();
+    begin_listening_internal(app, Some(pre_roll_16k));
+}
+
+fn start_barge_in_monitor_if_enabled(app: &AppHandle, tts_session_id: u64) {
+    let state = app.state::<BeckState>();
+    let voice_barge_in = state
+        .tts_cfg
+        .lock()
+        .map(|cfg| cfg.voice_barge_in)
+        .unwrap_or(false);
+    if !voice_barge_in {
+        return;
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_handle.state::<BeckState>();
+        let is_recording = state
+            .recorder
+            .lock()
+            .map(|r| r.is_some())
+            .unwrap_or(true);
+        if !state.tts.is_speaking()
+            || state.tts.current_session_id() != tts_session_id
+            || state.busy.load(Ordering::SeqCst)
+            || is_recording
+        {
+            return;
+        }
+
+        stop_barge_in_monitor(&app_handle);
+
+        let app_for_trigger = app_handle.clone();
+        match audio::start_barge_in_monitor(move |pre_roll_16k| {
+            let app_for_barge = app_for_trigger.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                handle_voice_barge_in(app_for_barge, tts_session_id, pre_roll_16k);
+            });
+        }) {
+            Ok(handle) => {
+                let state = app_handle.state::<BeckState>();
+                let still_valid = state.tts.is_speaking()
+                    && state.tts.current_session_id() == tts_session_id
+                    && state.recorder.lock().map(|r| r.is_none()).unwrap_or(false);
+                if !still_valid {
+                    handle.stop();
+                    return;
+                }
+                if let Ok(mut slot) = state.barge_in_monitor.lock() {
+                    if let Some(prev) = slot.replace(handle) {
+                        prev.stop();
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[barge-in] failed to start voice VAD monitor: {err}");
+            }
         }
     });
 }
@@ -788,6 +915,8 @@ fn handle_wake_trigger(app: AppHandle) {
     if state.busy.load(Ordering::SeqCst) {
         return;
     }
+    let is_speaking = state.tts.is_speaking()
+        || state.ui.lock().map(|ui| ui.speaking).unwrap_or(false);
     let is_idle = state
         .ui
         .lock()
@@ -798,13 +927,18 @@ fn handle_wake_trigger(app: AppHandle) {
         .lock()
         .map(|r| r.is_some())
         .unwrap_or(true);
-    if !is_idle || has_recorder {
+    if (!is_idle && !is_speaking) || has_recorder {
         return;
+    }
+
+    if is_speaking {
+        eprintln!("[barge-in] wake word triggered during speaking");
+        state.tts.stop_speaking();
     }
 
     // Ensure the Python mic stream is fully closed before starting cpal capture.
     state.wakeword.pause_and_wait(Duration::from_millis(400));
-    toggle_recording_internal(app);
+    begin_listening_internal(app, None);
 }
 
 fn start_wakeword_worker_async(app: AppHandle, cfg_dir: PathBuf, cfg: WakeWordConfig) {
@@ -833,14 +967,25 @@ fn set_speaking_state(app: &AppHandle, speaking: bool) {
     }
 }
 
-fn handle_tts_event(app: AppHandle, event: TtsEventKind) {
-    match event {
+fn handle_tts_event(app: AppHandle, event: TtsEvent) {
+    match event.kind {
         TtsEventKind::Ready => {}
         TtsEventKind::Speaking => {
+            let state = app.state::<BeckState>();
+            if state.tts.current_session_id() != event.session_id || !state.tts.is_speaking() {
+                return;
+            }
             set_speaking_state(&app, true);
             refresh_escape_shortcut(&app);
+            resume_wake_for_speaking(&app);
+            start_barge_in_monitor_if_enabled(&app, event.session_id);
         }
         TtsEventKind::Done | TtsEventKind::Stopped | TtsEventKind::Error => {
+            let state = app.state::<BeckState>();
+            if state.tts.current_session_id() != event.session_id {
+                return;
+            }
+            stop_barge_in_monitor(&app);
             set_speaking_state(&app, false);
             refresh_escape_shortcut(&app);
             schedule_wake_resume(&app);
@@ -864,6 +1009,7 @@ fn dismiss_internal(app: &AppHandle) {
     let state = app.state::<BeckState>();
     state.run_gen.fetch_add(1, Ordering::SeqCst);
     state.tts.stop_speaking();
+    stop_barge_in_monitor(app);
     abort_active_agy(app, false);
     let active_handle = take_active_recorder(app, None);
     state.busy.store(false, Ordering::SeqCst);
@@ -893,6 +1039,7 @@ fn shutdown_worker(app: &AppHandle) {
     }
     state.timer.shutdown();
     state.tts.shutdown(true);
+    stop_barge_in_monitor(app);
     state.wakeword.stop(true);
     abort_active_agy(app, true);
     if let Some(handle) = take_active_recorder(app, None) {
@@ -973,15 +1120,45 @@ fn execute_transcript_for_run(
         ui.transcribe_ms = transcribe_ms;
     }
 
+    let agy_cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = app.state::<BeckState>().active_agy_cancel.lock() {
+        *guard = Some(Arc::clone(&agy_cancel));
+    }
+
     let route_result = {
         let state = app.state::<BeckState>();
         router::route_transcript(
             &transcript,
             &state.active_agy_pid,
+            &agy_cancel,
             cfg_dir.as_deref(),
             &state.timer,
         )
     };
+
+    if let Ok(mut guard) = app.state::<BeckState>().active_agy_cancel.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &agy_cancel))
+        {
+            *guard = None;
+        }
+    }
+
+    if let Err(ref route_err) = route_result {
+        if route_err.kind == RouteErrorKind::Cancelled {
+            let route = history::classify_route(predicted_target, predicted_detail);
+            let entries = app.state::<BeckState>().history.record(
+                &transcript,
+                route,
+                route_err.kind.as_history_status(),
+                Some(&route_err.message),
+                Some(route_err.elapsed_ms),
+            );
+            emit_history_updated(&app, entries);
+            return;
+        }
+    }
 
     if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) != my_run {
         return;
@@ -997,6 +1174,7 @@ fn execute_transcript_for_run(
                     route,
                     "ok",
                     Some(&outcome.output),
+                    Some(outcome.elapsed_ms as u64),
                 );
                 emit_history_updated(&app, entries);
             }
@@ -1043,31 +1221,38 @@ fn execute_transcript_for_run(
                     .state::<BeckState>()
                     .tts
                     .speak(&spoken, &tts_cfg.voice, tts_cfg.speed)
+                    .is_some()
                 {
                     started_tts = true;
                     refresh_escape_shortcut(&app);
                 }
             }
         }
-        Err(err) => {
+        Err(route_err) => {
             let route = history::classify_route(predicted_target, predicted_detail);
-            let entries = app
-                .state::<BeckState>()
-                .history
-                .record(&transcript, route, "error", Some(&err));
+            let entries = app.state::<BeckState>().history.record(
+                &transcript,
+                route,
+                route_err.kind.as_history_status(),
+                Some(&route_err.message),
+                Some(route_err.elapsed_ms),
+            );
             emit_history_updated(&app, entries);
 
             update_and_emit(&app, |ui| {
                 ui.status = "error".to_string();
                 ui.status_text = None;
-                ui.error = Some(err);
+                ui.action_ms = Some(route_err.elapsed_ms);
+                ui.error = Some(route_err.message);
             });
         }
     }
 
     if app.state::<BeckState>().run_gen.load(Ordering::SeqCst) == my_run {
         app.state::<BeckState>().busy.store(false, Ordering::SeqCst);
-        if !started_tts {
+        if started_tts {
+            resume_wake_for_speaking(&app);
+        } else {
             schedule_wake_resume(&app);
         }
     }
@@ -1154,16 +1339,21 @@ fn cancel_no_speech_session(app: AppHandle, session_id: u64) {
     schedule_wake_resume(&app);
 }
 
-fn spawn_silence_watcher(app: AppHandle, session_id: u64, monitor: RecordingMonitor) {
+fn spawn_silence_watcher(
+    app: AppHandle,
+    session_id: u64,
+    monitor: RecordingMonitor,
+    pre_armed: bool,
+) {
     const SPEECH_DIP_RESET_MS: u64 = 250;
 
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
-        let mut last_tick = started;
-        let mut speech_ms: u64 = 0;
+        let mut last_audio_tick = started;
+        let mut speech_ms: u64 = if pre_armed { MIN_SPEECH_MS } else { 0 };
         let mut quiet_ms_before_arm: u64 = 0;
-        let mut speech_armed = false;
-        let mut last_speech_at: Option<Instant> = None;
+        let mut speech_armed = pre_armed;
+        let mut last_speech_at: Option<Instant> = if pre_armed { Some(started) } else { None };
 
         loop {
             thread::sleep(Duration::from_millis(30));
@@ -1175,21 +1365,24 @@ fn spawn_silence_watcher(app: AppHandle, session_id: u64, monitor: RecordingMoni
             }
 
             let now = Instant::now();
-            let dt = now.duration_since(last_tick).as_millis() as u64;
-            last_tick = now;
 
-            if monitor.take_peak_rms() >= SPEECH_RMS_THRESHOLD {
-                speech_ms = speech_ms.saturating_add(dt);
-                quiet_ms_before_arm = 0;
-                last_speech_at = Some(now);
-                if speech_ms >= MIN_SPEECH_MS {
-                    speech_armed = true;
-                }
-            } else if !speech_armed && speech_ms > 0 {
-                quiet_ms_before_arm = quiet_ms_before_arm.saturating_add(dt);
-                if quiet_ms_before_arm > SPEECH_DIP_RESET_MS {
-                    speech_ms = 0;
+            if let Some(rms) = monitor.take_peak_rms_if_updated() {
+                let dt = now.duration_since(last_audio_tick).as_millis() as u64;
+                last_audio_tick = now;
+
+                if rms >= SPEECH_RMS_THRESHOLD {
+                    speech_ms = speech_ms.saturating_add(dt);
                     quiet_ms_before_arm = 0;
+                    last_speech_at = Some(now);
+                    if speech_ms >= MIN_SPEECH_MS {
+                        speech_armed = true;
+                    }
+                } else if !speech_armed && speech_ms > 0 {
+                    quiet_ms_before_arm = quiet_ms_before_arm.saturating_add(dt);
+                    if quiet_ms_before_arm > SPEECH_DIP_RESET_MS {
+                        speech_ms = 0;
+                        quiet_ms_before_arm = 0;
+                    }
                 }
             }
 
@@ -1225,20 +1418,27 @@ fn spawn_silence_watcher(app: AppHandle, session_id: u64, monitor: RecordingMoni
     });
 }
 
-fn toggle_recording_internal(app: AppHandle) {
-    if let Some(handle) = take_active_recorder(&app, None) {
-        finish_recording_and_transcribe(app, handle);
+fn begin_listening_internal(app: AppHandle, pre_roll_16k: Option<Vec<i16>>) {
+    let state = app.state::<BeckState>();
+    if state
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
 
-    let state = app.state::<BeckState>();
-    if state.busy.load(Ordering::SeqCst) {
+    if state.recorder.lock().map(|r| r.is_some()).unwrap_or(true) {
+        state.busy.store(false, Ordering::SeqCst);
         return;
     }
 
     state.tts.stop_speaking();
+    stop_barge_in_monitor(&app);
+    if state.timer.is_finished() {
+        let _ = state.timer.dismiss();
+    }
     state.wakeword.cancel_pending_resume();
-    state.busy.store(true, Ordering::SeqCst);
     let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
     update_and_emit(&app, |ui| {
         ui.status = "listening".to_string();
@@ -1263,7 +1463,15 @@ fn toggle_recording_internal(app: AppHandle) {
             return;
         }
 
-        match audio::start_recording() {
+        let pre_roll = pre_roll_16k.unwrap_or_default();
+        let pre_armed = !pre_roll.is_empty();
+        let start_res = if pre_armed {
+            audio::start_recording_with_preroll(pre_roll)
+        } else {
+            audio::start_recording()
+        };
+
+        match start_res {
             Ok(handle) => {
                 let state = app.state::<BeckState>();
                 if state.run_gen.load(Ordering::SeqCst) != my_run {
@@ -1272,11 +1480,16 @@ fn toggle_recording_internal(app: AppHandle) {
                     return;
                 }
                 let monitor = handle.monitor();
-                if let Ok(mut recorder) = state.recorder.lock() {
-                    *recorder = Some((my_run, handle));
+                let stale_prev = state
+                    .recorder
+                    .lock()
+                    .ok()
+                    .and_then(|mut recorder| recorder.replace((my_run, handle)));
+                if let Some((_, prev_handle)) = stale_prev {
+                    prev_handle.stop_and_discard();
                 }
                 state.busy.store(false, Ordering::SeqCst);
-                spawn_silence_watcher(app.clone(), my_run, monitor);
+                spawn_silence_watcher(app.clone(), my_run, monitor, pre_armed);
             }
             Err(err) => {
                 let state = app.state::<BeckState>();
@@ -1291,6 +1504,30 @@ fn toggle_recording_internal(app: AppHandle) {
             }
         }
     });
+}
+
+fn toggle_recording_internal(app: AppHandle) {
+    if let Some(handle) = take_active_recorder(&app, None) {
+        finish_recording_and_transcribe(app, handle);
+        return;
+    }
+
+    // Pressing the activation hotkey while in `thinking` cancels the in-flight agy call
+    // and transitions immediately to `listening`.
+    let is_thinking = app
+        .state::<BeckState>()
+        .ui
+        .lock()
+        .map(|ui| ui.status == "thinking")
+        .unwrap_or(false);
+    if is_thinking {
+        let state = app.state::<BeckState>();
+        state.run_gen.fetch_add(1, Ordering::SeqCst);
+        abort_active_agy(&app, false);
+        state.busy.store(false, Ordering::SeqCst);
+    }
+
+    begin_listening_internal(app, None);
 }
 
 fn toggle_window_visibility(app: &AppHandle) {
@@ -1470,6 +1707,7 @@ fn update_tts_settings(
     voice: String,
     speed: f32,
     speak_local_actions: bool,
+    voice_barge_in: bool,
 ) -> Result<SettingsPayload, String> {
     let state = app.state::<BeckState>();
     let cfg_dir = state
@@ -1491,6 +1729,7 @@ fn update_tts_settings(
                 speed,
                 max_chars: cfg.max_chars,
                 speak_local_actions,
+                voice_barge_in,
             });
             *cfg = sanitized.clone();
             (prev, sanitized)
@@ -1498,12 +1737,20 @@ fn update_tts_settings(
 
     tts::save_tts_config(&cfg_dir, &next_cfg)?;
 
+    if !next_cfg.voice_barge_in || !next_cfg.enabled {
+        stop_barge_in_monitor(&app);
+    } else if state.tts.is_speaking() {
+        let sid = state.tts.current_session_id();
+        start_barge_in_monitor_if_enabled(&app, sid);
+    }
+
     if next_cfg.enabled && !was_enabled {
         start_tts_worker_async(app.clone(), cfg_dir, next_cfg);
     } else if !next_cfg.enabled && was_enabled {
         let app_for_stop = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             app_for_stop.state::<BeckState>().tts.shutdown(false);
+            stop_barge_in_monitor(&app_for_stop);
             set_speaking_state(&app_for_stop, false);
             refresh_escape_shortcut(&app_for_stop);
             schedule_wake_resume(&app_for_stop);
@@ -1610,6 +1857,7 @@ fn run_macro_by_name(app: AppHandle, name: String) -> Result<(), String> {
         handle.stop_and_discard();
     }
     state.tts.stop_speaking();
+    stop_barge_in_monitor(&app);
     state.wakeword.cancel_pending_resume();
     state.busy.store(true, Ordering::SeqCst);
     let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1677,6 +1925,7 @@ fn rerun_command(app: AppHandle, id: u64) -> Result<(), String> {
         handle.stop_and_discard();
     }
     state.tts.stop_speaking();
+    stop_barge_in_monitor(&app);
     state.wakeword.cancel_pending_resume();
     state.busy.store(true, Ordering::SeqCst);
     let my_run = state.run_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1727,6 +1976,7 @@ fn dismiss_timer(app: AppHandle) {
     let state = app.state::<BeckState>();
     if state.timer.is_finished() {
         state.tts.stop_speaking();
+        stop_barge_in_monitor(&app);
     }
     let _ = state.timer.dismiss();
 }
@@ -1746,6 +1996,7 @@ fn cancel_timer(app: AppHandle) {
     let state = app.state::<BeckState>();
     if state.timer.is_finished() {
         state.tts.stop_speaking();
+        stop_barge_in_monitor(&app);
     }
     let _ = state.timer.cancel();
 }
@@ -1824,6 +2075,7 @@ pub fn run() {
                             .unwrap_or(true);
                         if ui_idle && state.timer.is_finished() {
                             state.tts.stop_speaking();
+                            stop_barge_in_monitor(app);
                             let _ = state.timer.dismiss();
                         } else {
                             dismiss_internal(app);

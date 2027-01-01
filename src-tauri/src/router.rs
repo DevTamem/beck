@@ -6,11 +6,12 @@ use chrono::Local;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -20,6 +21,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const KILL_ALIASES: &[&str] = &["kill ", "close ", "quit ", "stop "];
 const ALLOWED_URI_SCHEMES: &[&str] = &["spotify:"];
+pub const DEFAULT_AGY_TIMEOUT_SECS: u64 = 20;
+
+const LEADING_FILLER_PREFIXES: &[&str] = &[
+    "hey beck ",
+    "hi beck ",
+    "ok beck ",
+    "okay beck ",
+    "beck ",
+    "please ",
+    "can you ",
+    "could you ",
+    "would you ",
+];
+
+const TRAILING_FILLER_SUFFIXES: &[&str] = &[" thank you", " thanks", " please"];
 
 const FILLER_WORDS: &[&str] = &[
     "you", "thanks", "thank", "uh", "um", "umm", "uhh", "hmm", "hm", "ah", "oh", "huh", "eh",
@@ -70,6 +86,65 @@ pub struct RouteOutcome {
     pub detail: String,
     pub output: String,
     pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteErrorKind {
+    Error,
+    Timeout,
+    Cancelled,
+}
+
+impl RouteErrorKind {
+    pub fn as_history_status(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteError {
+    pub kind: RouteErrorKind,
+    pub message: String,
+    pub elapsed_ms: u64,
+}
+
+impl RouteError {
+    fn error(message: impl Into<String>, elapsed_ms: u64) -> Self {
+        Self {
+            kind: RouteErrorKind::Error,
+            message: message.into(),
+            elapsed_ms,
+        }
+    }
+
+    fn timeout(timeout_secs: u64, elapsed_ms: u64) -> Self {
+        Self {
+            kind: RouteErrorKind::Timeout,
+            message: format!("Antigravity timed out after {timeout_secs}s."),
+            elapsed_ms,
+        }
+    }
+
+    fn cancelled(elapsed_ms: u64) -> Self {
+        Self {
+            kind: RouteErrorKind::Cancelled,
+            message: "Cancelled.".to_string(),
+            elapsed_ms,
+        }
+    }
+}
+
+pub fn agy_timeout() -> Duration {
+    let secs = std::env::var("BECK_AGY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(5, 300))
+        .unwrap_or(DEFAULT_AGY_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 pub struct WhisperWorker {
@@ -310,10 +385,21 @@ fn collapse_repeated_phrase(normalized: &str) -> (String, bool) {
 }
 
 fn normalize_transcript(raw: &str) -> (String, bool) {
+    let chars: Vec<char> = raw.trim().chars().collect();
     let mut cleaned = String::with_capacity(raw.len());
-    for c in raw.trim().chars() {
+    for (i, &c) in chars.iter().enumerate() {
         if c == '\'' || c == '\u{2019}' {
             // Strip apostrophes so "what's" -> "whats" and "today's" -> "todays".
+            continue;
+        }
+        if c == '.'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            // Preserve decimal points inside numbers (e.g., "1.5", "2.5").
+            cleaned.push('.');
             continue;
         }
         if c.is_alphanumeric() || c.is_whitespace() {
@@ -325,6 +411,35 @@ fn normalize_transcript(raw: &str) -> (String, bool) {
 
     let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     collapse_repeated_phrase(&joined)
+}
+
+fn strip_command_fillers(normalized: &str) -> &str {
+    let mut s = normalized.trim();
+    loop {
+        let mut changed = false;
+        for prefix in LEADING_FILLER_PREFIXES {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                let rest = rest.trim_start();
+                if !rest.is_empty() {
+                    s = rest;
+                    changed = true;
+                }
+            }
+        }
+        for suffix in TRAILING_FILLER_SUFFIXES {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                let rest = rest.trim_end();
+                if !rest.is_empty() {
+                    s = rest;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    s
 }
 
 fn is_single_word_filler(normalized: &str) -> bool {
@@ -610,7 +725,8 @@ fn parse_spoken_number(raw: &str) -> Option<i32> {
 
 fn parse_set_volume(normalized: &str) -> Option<u8> {
     let rest = normalized
-        .strip_prefix("set volume to ")
+        .strip_prefix("set the volume to ")
+        .or_else(|| normalized.strip_prefix("set volume to "))
         .or_else(|| normalized.strip_prefix("volume "))?;
     let trimmed = rest.trim().strip_suffix("percent").unwrap_or(rest).trim();
     if trimmed.is_empty() {
@@ -660,18 +776,29 @@ fn parse_attached_duration(token: &str) -> Option<u64> {
     }
 
     let mut i = 0;
-    let mut total: u64 = 0;
+    let mut total: f64 = 0.0;
     let mut segments = 0;
 
     while i < bytes.len() {
         let num_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
+        let mut seen_dot = false;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                i += 1;
+            } else if bytes[i] == b'.' && !seen_dot && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+                seen_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
         }
         if i == num_start {
             return None;
         }
-        let value = token[num_start..i].parse::<u64>().ok()?;
+        let value = token[num_start..i].parse::<f64>().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
 
         let unit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
@@ -680,13 +807,13 @@ fn parse_attached_duration(token: &str) -> Option<u64> {
         if i == unit_start {
             return None;
         }
-        let mult = unit_seconds(&token[unit_start..i])?;
-        total = total.saturating_add(value.saturating_mul(mult));
+        let mult = unit_seconds(&token[unit_start..i])? as f64;
+        total += value * mult;
         segments += 1;
     }
 
     if segments > 0 {
-        Some(total)
+        Some(total.round().max(0.0) as u64)
     } else {
         None
     }
@@ -732,23 +859,25 @@ fn parse_timer_tens(word: &str) -> Option<u64> {
     }
 }
 
-fn parse_timer_number_tokens(tokens: &[&str]) -> Option<(u64, usize)> {
+fn parse_timer_number_tokens(tokens: &[&str]) -> Option<(f64, usize)> {
     let first = *tokens.first()?;
-    if let Ok(n) = first.parse::<u64>() {
-        return Some((n, 1));
+    if let Ok(n) = first.parse::<f64>() {
+        if n.is_finite() && n >= 0.0 {
+            return Some((n, 1));
+        }
     }
     if let Some(tens) = parse_timer_tens(first) {
         if let Some(second) = tokens.get(1) {
             if let Some(ones) = parse_timer_word_unit(second) {
                 if (1..=9).contains(&ones) {
-                    return Some((tens + ones, 2));
+                    return Some(((tens + ones) as f64, 2));
                 }
             }
         }
-        return Some((tens, 1));
+        return Some((tens as f64, 1));
     }
     if let Some(u) = parse_timer_word_unit(first) {
-        return Some((u, 1));
+        return Some((u as f64, 1));
     }
     None
 }
@@ -769,6 +898,11 @@ fn parse_duration_segment(tokens: &[&str]) -> Option<(u64, usize)> {
     }
     if tokens.len() >= 2 && tokens[0] == "half" && tokens[1] == "hour" {
         return Some((1800, 2));
+    }
+
+    // Spoken shorthands: "half a minute", "half minute"
+    if tokens.len() >= 3 && tokens[0] == "half" && tokens[1] == "a" && tokens[2] == "minute" {
+        return Some((30, 3));
     }
 
     // Spoken shorthands: "[a] couple [of] <unit>"
@@ -800,11 +934,22 @@ fn parse_duration_segment(tokens: &[&str]) -> Option<(u64, usize)> {
         }
     }
 
-    // Standard "<number> <unit>"
+    // Standard "<number> [and a half] <unit>"
     let (value, num_consumed) = parse_timer_number_tokens(tokens)?;
+    if tokens.len() >= num_consumed + 4
+        && tokens[num_consumed] == "and"
+        && tokens[num_consumed + 1] == "a"
+        && tokens[num_consumed + 2] == "half"
+    {
+        if let Some(mult) = unit_seconds(tokens[num_consumed + 3]) {
+            let secs = ((value + 0.5) * mult as f64).round().max(0.0) as u64;
+            return Some((secs, num_consumed + 4));
+        }
+    }
     let unit = *tokens.get(num_consumed)?;
     let mult = unit_seconds(unit)?;
-    Some((value.saturating_mul(mult), num_consumed + 1))
+    let secs = (value * mult as f64).round().max(0.0) as u64;
+    Some((secs, num_consumed + 1))
 }
 
 fn parse_duration_tokens(tokens: &[&str]) -> Option<(u64, usize)> {
@@ -976,15 +1121,15 @@ pub fn parse_timer_command(normalized: &str) -> Option<TimerCommand> {
     }
 
     // Start aliases:
-    // - "(set|sit|sat|said|start) [a] (timer|time|countdown) [for] <dur> [for/called/named <label>]"
-    // - "(timer|countdown) [for] <dur> [for/called/named <label>]"
+    // - "(set|sit|sat|said|start) [a|the] (timer|time|countdown) [for|from] <dur> [for/called/named <label>]"
+    // - "(timer|countdown) [for|from] <dur> [for/called/named <label>]"
     let tokens: Vec<&str> = s.split_whitespace().collect();
     if let Some(&first) = tokens.first() {
         let after_header: Option<&[&str]> = if matches!(first, "timer" | "countdown") {
             Some(&tokens[1..])
         } else if matches!(first, "set" | "sit" | "sat" | "said" | "start") {
             let mut idx = 1;
-            if tokens.get(idx) == Some(&"a") {
+            if matches!(tokens.get(idx), Some(&"a" | &"the")) {
                 idx += 1;
             }
             if matches!(tokens.get(idx), Some(&"timer" | &"time" | &"countdown")) {
@@ -997,7 +1142,7 @@ pub fn parse_timer_command(normalized: &str) -> Option<TimerCommand> {
         };
 
         if let Some(rest) = after_header {
-            let start_idx = usize::from(rest.first() == Some(&"for"));
+            let start_idx = usize::from(matches!(rest.first(), Some(&"for" | &"from")));
             if let Some((duration_secs, consumed)) = parse_duration_tokens(&rest[start_idx..]) {
                 if let Some(label) = extract_trailing_label(
                     &rest[start_idx + consumed..],
@@ -1012,26 +1157,37 @@ pub fn parse_timer_command(normalized: &str) -> Option<TimerCommand> {
         }
     }
 
-    // Start aliases: "(set|sit|sat|said|start) [a] <dur> [label] (timer|time|countdown)"
-    if matches!(
+    // Start aliases:
+    // - "(set|sit|sat|said|start) [a|the] <dur> [label] (timer|time|countdown) [for/called/named <label>]"
+    // - "[a|the] <dur> [label] (timer|countdown) [for/called/named <label>]" (e.g., "10 minute timer", "half an hour timer")
+    let has_start_verb = matches!(
         tokens.first(),
         Some(&"set" | &"sit" | &"sat" | &"said" | &"start")
-    ) {
-        let rest = &tokens[1..];
-        let parsed = parse_duration_tokens(rest).or_else(|| {
-            if rest.first() == Some(&"a") {
-                parse_duration_tokens(&rest[1..]).map(|(dur, c)| (dur, c + 1))
-            } else {
-                None
-            }
-        });
+    );
+    let dur_base = if has_start_verb {
+        &tokens[1..]
+    } else {
+        &tokens[..]
+    };
+    let parsed = parse_duration_tokens(dur_base).or_else(|| {
+        if matches!(dur_base.first(), Some(&"a" | &"the")) {
+            parse_duration_tokens(&dur_base[1..]).map(|(dur, c)| (dur, c + 1))
+        } else {
+            None
+        }
+    });
 
-        if let Some((duration_secs, consumed)) = parsed {
-            let tail = &rest[consumed..];
-            if tail.is_empty() {
-                return None;
+    if let Some((duration_secs, consumed)) = parsed {
+        let tail = &dur_base[consumed..];
+        let is_valid_suffix = |w: &&str| {
+            if has_start_verb {
+                matches!(*w, "timer" | "time" | "countdown")
+            } else {
+                matches!(*w, "timer" | "countdown")
             }
-            if matches!(tail.last(), Some(&"timer" | &"time" | &"countdown")) {
+        };
+        if !tail.is_empty() {
+            if tail.last().is_some_and(is_valid_suffix) {
                 let mid = &tail[..tail.len() - 1];
                 let label = if mid.is_empty() {
                     None
@@ -1043,7 +1199,7 @@ pub fn parse_timer_command(normalized: &str) -> Option<TimerCommand> {
                     label,
                 });
             }
-            if matches!(tail.first(), Some(&"timer" | &"time" | &"countdown")) {
+            if tail.first().is_some_and(is_valid_suffix) {
                 let label = extract_trailing_label(&tail[1..], &["for", "called", "named"])?;
                 return Some(TimerCommand::Start {
                     duration_secs,
@@ -1073,8 +1229,11 @@ enum LocalAction<'a> {
 }
 
 fn match_builtin_local(normalized: &str) -> Option<LocalAction<'_>> {
-    match normalized {
-        "what time is it" | "current time" | "whats the time" => Some(LocalAction::Time),
+    let cmd = strip_command_fillers(normalized);
+    match cmd {
+        "what time is it" | "what is the time" | "current time" | "whats the time" | "tell me the time" => {
+            Some(LocalAction::Time)
+        }
         "date"
         | "what date"
         | "what day"
@@ -1086,24 +1245,45 @@ fn match_builtin_local(normalized: &str) -> Option<LocalAction<'_>> {
         | "current date"
         | "to days date"
         | "today is date" => Some(LocalAction::Date),
-        "play" | "pause" | "paws" | "play pause" | "resume" => Some(LocalAction::MediaPlayPause),
-        "next" | "next track" | "next song" | "skip" => Some(LocalAction::MediaNext),
+        "play" | "pause" | "paws" | "play pause" | "resume" | "play music" | "pause music" => {
+            Some(LocalAction::MediaPlayPause)
+        }
+        "next" | "next track" | "next song" | "skip" | "skip song" | "skip track" => {
+            Some(LocalAction::MediaNext)
+        }
         "previous" | "previous track" | "previous song" | "last song" => {
             Some(LocalAction::MediaPrev)
         }
-        "mute" => Some(LocalAction::VolumeMute(Some(true))),
-        "unmute" | "on mute" => Some(LocalAction::VolumeMute(Some(false))),
+        "mute" | "mute volume" | "mute audio" => Some(LocalAction::VolumeMute(Some(true))),
+        "unmute" | "on mute" | "unmute volume" | "unmute audio" => {
+            Some(LocalAction::VolumeMute(Some(false)))
+        }
         "toggle mute" => Some(LocalAction::VolumeMute(None)),
-        "volume up" | "turn it up" | "louder" => Some(LocalAction::VolumeUp),
-        "volume down" | "turn it down" | "quieter" => Some(LocalAction::VolumeDown),
-        "lock" | "lock screen" | "lock computer" => Some(LocalAction::LockScreen),
-        "sleep" | "put computer to sleep" | "sleep computer" => Some(LocalAction::SleepComputer),
+        "volume up"
+        | "turn it up"
+        | "turn up volume"
+        | "turn up the volume"
+        | "increase volume"
+        | "raise volume"
+        | "louder" => Some(LocalAction::VolumeUp),
+        "volume down"
+        | "turn it down"
+        | "turn down volume"
+        | "turn down the volume"
+        | "decrease volume"
+        | "lower volume"
+        | "quieter" => Some(LocalAction::VolumeDown),
+        "lock" | "lock screen" | "lock the screen" | "lock computer" | "lock my computer"
+        | "lock my pc" => Some(LocalAction::LockScreen),
+        "sleep" | "put computer to sleep" | "sleep computer" | "sleep my computer" => {
+            Some(LocalAction::SleepComputer)
+        }
         _ => {
-            if let Some(timer_cmd) = parse_timer_command(normalized) {
+            if let Some(timer_cmd) = parse_timer_command(cmd) {
                 Some(LocalAction::Timer(timer_cmd))
-            } else if let Some(level) = parse_set_volume(normalized) {
+            } else if let Some(level) = parse_set_volume(cmd) {
                 Some(LocalAction::VolumeSet(level))
-            } else if let Some(query) = parse_google_query(normalized) {
+            } else if let Some(query) = parse_google_query(cmd) {
                 Some(LocalAction::GoogleSearch(query))
             } else {
                 None
@@ -1240,33 +1420,36 @@ pub fn predict_target(transcript: &str, config_dir: Option<&Path>) -> (&'static 
     if normalized.is_empty() {
         return ("local", "ignored");
     }
-    if let Some(action) = match_builtin_local(&normalized) {
+    let command = strip_command_fillers(&normalized);
+    if let Some(action) = match_builtin_local(command) {
         return ("local", builtin_detail(&action));
     }
-    if is_single_word_filler(&normalized) {
+    if is_single_word_filler(&normalized) || is_single_word_filler(command) {
         return ("local", "ignored");
     }
     if let Ok(shortcuts) = load_shortcuts(config_dir) {
-        if let Some(app) = normalized.strip_prefix("open ") {
+        if let Some(app) = command.strip_prefix("open ") {
             if find_case_insensitive(&shortcuts.open, app).is_some() {
                 return ("local", "open");
             }
         }
-        if let Some(app) = strip_kill_prefix(&normalized) {
+        if let Some(app) = strip_kill_prefix(command) {
             if find_case_insensitive(&shortcuts.kill_allowlist, app).is_some() {
                 return ("local", "kill");
             }
-            return ("local", "blocked");
         }
     }
-    if macros::is_list_macros_command(&normalized) {
+    if macros::is_list_macros_command(command) {
         return ("local", "info");
     }
     let macro_cfg = macros::load_macros(config_dir);
-    if macros::match_macro(&normalized, &macro_cfg).is_some() {
+    if macros::match_macro(command, &macro_cfg).is_some() {
         return ("local", "macro");
     }
-    match classify_mcp_profile(transcript, &normalized) {
+    if strip_kill_prefix(command).is_some() {
+        return ("local", "blocked");
+    }
+    match classify_mcp_profile(transcript, command) {
         McpProfile::BlockedCombo => ("local", "blocked"),
         McpProfile::Web => ("agy", "web"),
         McpProfile::Files => ("agy", "files"),
@@ -1277,9 +1460,10 @@ pub fn predict_target(transcript: &str, config_dir: Option<&Path>) -> (&'static 
 pub fn route_transcript(
     transcript: &str,
     active_agy_pid: &Mutex<Option<u32>>,
+    cancel_flag: &Arc<AtomicBool>,
     mcp_workspace_dir: Option<&Path>,
     timer: &TimerManager,
-) -> Result<RouteOutcome, String> {
+) -> Result<RouteOutcome, RouteError> {
     let started = Instant::now();
     let (normalized, was_deduped) = normalize_transcript(transcript);
 
@@ -1292,7 +1476,9 @@ pub fn route_transcript(
         });
     }
 
-    if let Some(action) = match_builtin_local(&normalized) {
+    let command = strip_command_fillers(&normalized);
+
+    if let Some(action) = match_builtin_local(command) {
         let detail = builtin_detail(&action).to_string();
         let output = match action {
             LocalAction::Time => Local::now().format("%-I:%M %p").to_string(),
@@ -1311,20 +1497,24 @@ pub fn route_transcript(
                 TimerCommand::Check => timer.remaining().1,
             },
             LocalAction::MediaPlayPause => {
-                win32::media_play_pause()?;
+                win32::media_play_pause()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Toggled playback".to_string()
             }
             LocalAction::MediaNext => {
-                win32::media_next_track()?;
+                win32::media_next_track()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Next track".to_string()
             }
             LocalAction::MediaPrev => {
-                win32::media_prev_track()?;
+                win32::media_prev_track()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Previous track".to_string()
             }
             LocalAction::VolumeMute(target) => match target {
                 Some(muted) => {
-                    win32::set_master_mute(muted)?;
+                    win32::set_master_mute(muted)
+                        .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                     if muted {
                         "Muted".to_string()
                     } else {
@@ -1332,7 +1522,8 @@ pub fn route_transcript(
                     }
                 }
                 None => {
-                    let muted = win32::volume_mute()?;
+                    let muted = win32::volume_mute()
+                        .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                     if muted {
                         "Muted".to_string()
                     } else {
@@ -1341,29 +1532,35 @@ pub fn route_transcript(
                 }
             },
             LocalAction::VolumeUp => {
-                win32::volume_up_step()?;
+                win32::volume_up_step()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Volume up".to_string()
             }
             LocalAction::VolumeDown => {
-                win32::volume_down_step()?;
+                win32::volume_down_step()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Volume down".to_string()
             }
             LocalAction::VolumeSet(level) => {
-                win32::set_master_volume(level)?;
+                win32::set_master_volume(level)
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 format!("Volume set to {level}%")
             }
             LocalAction::GoogleSearch(query) => {
                 let encoded = percent_encode_query(query);
                 let url = format!("https://www.google.com/search?q={encoded}");
-                win32::open_url_or_uri(&url)?;
+                win32::open_url_or_uri(&url)
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Searching Google...".to_string()
             }
             LocalAction::LockScreen => {
-                win32::lock_workstation()?;
+                win32::lock_workstation()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Locked screen".to_string()
             }
             LocalAction::SleepComputer => {
-                win32::sleep_computer()?;
+                win32::sleep_computer()
+                    .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
                 "Going to sleep...".to_string()
             }
         };
@@ -1376,7 +1573,7 @@ pub fn route_transcript(
         });
     }
 
-    if is_single_word_filler(&normalized) {
+    if is_single_word_filler(&normalized) || is_single_word_filler(command) {
         return Ok(RouteOutcome {
             target: "local".to_string(),
             detail: "ignored".to_string(),
@@ -1385,11 +1582,13 @@ pub fn route_transcript(
         });
     }
 
-    let shortcuts = load_shortcuts(mcp_workspace_dir)?;
+    let shortcuts = load_shortcuts(mcp_workspace_dir)
+        .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
 
-    if let Some(app) = normalized.strip_prefix("open ") {
+    if let Some(app) = command.strip_prefix("open ") {
         if let Some(target) = find_case_insensitive(&shortcuts.open, app) {
-            spawn_open_target(target)?;
+            spawn_open_target(target)
+                .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
 
             return Ok(RouteOutcome {
                 target: "local".to_string(),
@@ -1400,7 +1599,7 @@ pub fn route_transcript(
         }
     }
 
-    if let Some(app) = strip_kill_prefix(&normalized) {
+    if let Some(app) = strip_kill_prefix(command) {
         if let Some(exe) = find_case_insensitive(&shortcuts.kill_allowlist, app) {
             if !win32::is_process_running(exe) {
                 return Ok(RouteOutcome {
@@ -1411,7 +1610,8 @@ pub fn route_transcript(
                 });
             }
 
-            win32::close_process(exe, true)?;
+            win32::close_process(exe, true)
+                .map_err(|e| RouteError::error(e, started.elapsed().as_millis() as u64))?;
 
             return Ok(RouteOutcome {
                 target: "local".to_string(),
@@ -1419,17 +1619,10 @@ pub fn route_transcript(
                 output: format!("Closed {app}"),
                 elapsed_ms: started.elapsed().as_millis(),
             });
-        } else {
-            return Ok(RouteOutcome {
-                target: "local".to_string(),
-                detail: "blocked".to_string(),
-                output: format!("Blocked: '{app}' is not in shortcuts.json kill_allowlist"),
-                elapsed_ms: started.elapsed().as_millis(),
-            });
         }
     }
 
-    if macros::is_list_macros_command(&normalized) {
+    if macros::is_list_macros_command(command) {
         let macro_cfg = macros::load_macros(mcp_workspace_dir);
         return Ok(RouteOutcome {
             target: "local".to_string(),
@@ -1440,7 +1633,7 @@ pub fn route_transcript(
     }
 
     let macro_cfg = macros::load_macros(mcp_workspace_dir);
-    if let Some(macro_def) = macros::match_macro(&normalized, &macro_cfg) {
+    if let Some(macro_def) = macros::match_macro(command, &macro_cfg) {
         let report = macros::execute_macro(macro_def);
         let detail = if report.failed() > 0 { "info" } else { "macro" };
         return Ok(RouteOutcome {
@@ -1451,7 +1644,16 @@ pub fn route_transcript(
         });
     }
 
-    let profile = classify_mcp_profile(transcript, &normalized);
+    if let Some(app) = strip_kill_prefix(command) {
+        return Ok(RouteOutcome {
+            target: "local".to_string(),
+            detail: "blocked".to_string(),
+            output: format!("Blocked: '{app}' is not in shortcuts.json kill_allowlist"),
+            elapsed_ms: started.elapsed().as_millis(),
+        });
+    }
+
+    let profile = classify_mcp_profile(transcript, command);
     if profile == McpProfile::BlockedCombo {
         return Ok(RouteOutcome {
             target: "local".to_string(),
@@ -1459,6 +1661,10 @@ pub fn route_transcript(
             output: "For security, Beck can't combine web fetching and local files in one command. Run them separately.".to_string(),
             elapsed_ms: started.elapsed().as_millis(),
         });
+    }
+
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(RouteError::cancelled(started.elapsed().as_millis() as u64));
     }
 
     let prompt = if was_deduped {
@@ -1479,16 +1685,83 @@ pub fn route_transcript(
         }
     }
 
-    let child = agy_cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn agy: {e}"))?;
+    let mut child = agy_cmd.spawn().map_err(|e| {
+        RouteError::error(
+            format!("Couldn't start Antigravity: {e}"),
+            started.elapsed().as_millis() as u64,
+        )
+    })?;
 
     let pid = child.id();
     if let Ok(mut guard) = active_agy_pid.lock() {
         *guard = Some(pid);
     }
 
-    let out_res = child.wait_with_output();
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let timeout = agy_timeout();
+    let agy_started = Instant::now();
+    let exit_status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            kill_process_tree(pid, true);
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Ok(mut guard) = active_agy_pid.lock() {
+                if *guard == Some(pid) {
+                    *guard = None;
+                }
+            }
+            return Err(RouteError::cancelled(started.elapsed().as_millis() as u64));
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if agy_started.elapsed() >= timeout {
+                    kill_process_tree(pid, true);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Ok(mut guard) = active_agy_pid.lock() {
+                        if *guard == Some(pid) {
+                            *guard = None;
+                        }
+                    }
+                    return Err(RouteError::timeout(
+                        timeout.as_secs(),
+                        started.elapsed().as_millis() as u64,
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                kill_process_tree(pid, true);
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(mut guard) = active_agy_pid.lock() {
+                    if *guard == Some(pid) {
+                        *guard = None;
+                    }
+                }
+                return Err(RouteError::error(
+                    format!("Antigravity process error: {err}"),
+                    started.elapsed().as_millis() as u64,
+                ));
+            }
+        }
+    };
 
     if let Ok(mut guard) = active_agy_pid.lock() {
         if *guard == Some(pid) {
@@ -1496,14 +1769,32 @@ pub fn route_transcript(
         }
     }
 
-    let out = out_res.map_err(|e| format!("Failed waiting for agy: {e}"))?;
-    let elapsed_ms = started.elapsed().as_millis();
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(RouteError::cancelled(started.elapsed().as_millis() as u64));
+    }
 
-    if !out.status.success() {
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(format!("agy exited with {:?}: {detail}", out.status.code()));
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let elapsed_ms = started.elapsed().as_millis();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+
+    if !exit_status.success() {
+        let raw_detail = if !stderr.is_empty() { &stderr } else { &stdout };
+        let summary = raw_detail
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim())
+            .unwrap_or("Unexpected error");
+        return Err(RouteError::error(
+            format!("Antigravity failed: {summary}"),
+            elapsed_ms as u64,
+        ));
     }
 
     let result_text = if !stdout.is_empty() {
@@ -1511,7 +1802,10 @@ pub fn route_transcript(
     } else if !stderr.is_empty() {
         stderr
     } else {
-        "(agy returned empty output)".to_string()
+        return Err(RouteError::error(
+            "Antigravity returned an empty response.",
+            elapsed_ms as u64,
+        ));
     };
 
     let profile_detail = match profile {
@@ -1534,7 +1828,7 @@ mod tests {
 
     fn parse(raw: &str) -> Option<TimerCommand> {
         let (norm, _) = normalize_transcript(raw);
-        parse_timer_command(&norm)
+        parse_timer_command(strip_command_fillers(&norm))
     }
 
     #[test]
@@ -1781,5 +2075,146 @@ mod tests {
         assert_eq!(parse("pause the time"), Some(TimerCommand::Pause));
         assert_eq!(parse("resume the time"), Some(TimerCommand::Resume));
         assert_eq!(parse("cancel the time"), Some(TimerCommand::Cancel));
+    }
+
+    #[test]
+    fn handles_flexible_timer_phrasings_decimals_and_fillers() {
+        assert_eq!(
+            parse("Set the timer for 10 minutes."),
+            Some(TimerCommand::Start {
+                duration_secs: 600,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a timer for ten seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 10,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("10 minute timer"),
+            Some(TimerCommand::Start {
+                duration_secs: 600,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("start timer 1 hour 30 minutes"),
+            Some(TimerCommand::Start {
+                duration_secs: 5400,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("half an hour timer"),
+            Some(TimerCommand::Start {
+                duration_secs: 1800,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("hey beck please set a timer for 2.5 minutes"),
+            Some(TimerCommand::Start {
+                duration_secs: 150,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("countdown from 45 seconds"),
+            Some(TimerCommand::Start {
+                duration_secs: 45,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("set a timer for 1.5 minutes"),
+            Some(TimerCommand::Start {
+                duration_secs: 90,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("1.5m timer"),
+            Some(TimerCommand::Start {
+                duration_secs: 90,
+                label: None
+            })
+        );
+        assert_eq!(
+            parse("can you cancel the timer please?"),
+            Some(TimerCommand::Cancel)
+        );
+        assert_eq!(
+            parse("hey beck how much time is left on the timer"),
+            Some(TimerCommand::Check)
+        );
+    }
+
+    #[test]
+    fn routes_non_timer_questions_local_fillers_macros_and_mcp_profiles() {
+        // Non-timer sentences containing "timer" must still route to agy.
+        assert_eq!(parse("what is a watchdog timer?"), None);
+        assert_eq!(
+            predict_target("what is a watchdog timer?", None),
+            ("agy", "")
+        );
+
+        // Local commands with polite / wake-word filler prefixes stay local.
+        assert_eq!(
+            predict_target("Hey Beck, please set the timer for 10 minutes.", None),
+            ("local", "timer")
+        );
+        assert_eq!(
+            predict_target("Beck, can you mute please?", None),
+            ("local", "volume")
+        );
+        assert_eq!(
+            predict_target("Could you lock the screen?", None),
+            ("local", "system")
+        );
+        assert_eq!(
+            predict_target("hey beck what is the time?", None),
+            ("local", "time")
+        );
+
+        // MCP profile isolation.
+        assert_eq!(
+            predict_target("list my files on desktop", None),
+            ("agy", "files")
+        );
+        assert_eq!(
+            predict_target("summarize https://example.com", None),
+            ("agy", "web")
+        );
+        assert_eq!(
+            predict_target("explain how TCP congestion control works", None),
+            ("agy", "")
+        );
+        assert_eq!(
+            predict_target("fetch https://example.com and save to my desktop notes", None),
+            ("local", "blocked")
+        );
+
+        // Macros take precedence over general agy queries.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!("beck-router-macro-test-{nonce}"));
+        fs::create_dir_all(&temp_dir).unwrap();
+        macros::ensure_default_macros(&temp_dir).unwrap();
+
+        assert_eq!(
+            predict_target("hey beck leaving desk", Some(&temp_dir)),
+            ("local", "macro")
+        );
+        assert_eq!(
+            predict_target("explain leaving a desk ergonomically", Some(&temp_dir)),
+            ("agy", "")
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
